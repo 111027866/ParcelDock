@@ -12,6 +12,7 @@ import org.json.JSONObject
 object CainiaoOutbound {
     private const val API_MINI_APP_ID = "mtop.cainiao.nbpickup.identity.code.mini.app"
     private const val API_STATION = "mtop.cainiao.nbpickup.identitycode.get"
+    private const val API_XNST_IDENTITY = "mtop.cainiao.pickup.identity.getIdentityMessage"
     private const val UNAVAILABLE = "未获取到在线码，请在菜鸟首页亮码"
 
     /** Config keys holding the offline TOTP seed JSON and the account that seed belongs to. */
@@ -40,6 +41,30 @@ object CainiaoOutbound {
         val cfg = db.config()
         val creds = db.credentials(Apps.CAINIAO)
         val selected = creds.firstOrNull { uid.isEmpty() || it.uid == uid }
+
+        // Campus Cainiao Station mode (user-enabled switch): fetch `XNST...` identity barcode
+        // directly from `mtop.cainiao.pickup.identity.getIdentityMessage` (3-min TTL).
+        if (cfg.cainiaoStationXnst) {
+            if (!forceRefresh &&
+                cfg.cainiaoIdentitySource == CainiaoStationCode.SOURCE_H5_XNST &&
+                CainiaoStationCode.accepts(cfg.cainiaoIdentityCode, CainiaoStationCode.SOURCE_H5_XNST) &&
+                cfg.cainiaoIdentityExpireAt > now + 60_000L &&
+                (uid.isEmpty() || cfg.cainiaoIdentityUid == uid) &&
+                cfg.cainiaoIdentityUid.isNotBlank()
+            ) {
+                return Result(true, cfg.cainiaoIdentityCode, cfg.cainiaoIdentityExpireAt, CainiaoStationCode.SOURCE_H5_XNST)
+            }
+            if (selected == null) {
+                return Result(false, error = "请先在模块内登录淘宝账号以获取菜鸟驿站身份码")
+            }
+            val auth = TaobaoAuth.from(CainiaoCredential.parse(selected.token))
+            if (!auth.hasLogin || auth.uid != selected.uid) {
+                return Result(false, error = "淘宝登录态无效，请重新登录")
+            }
+            val xnstRes = fetchViaXnstH5(auth)
+            return if (xnstRes.ok) persist(ctx, db, xnstRes, selected.uid) else xnstRes
+        }
+
         val cachedApp = CainiaoStationCode.appCaptured(cfg, uid.ifEmpty { null }, now)
 
         if (!forceRefresh) {
@@ -150,6 +175,37 @@ object CainiaoOutbound {
         val until = CainiaoStationCode.expiration(model.opt("expireTime"), now)
         if (until <= now) return Result(false, error = "出库码过期或有效期不明，请在菜鸟首页亮码")
         return Result(true, code, until, source)
+    }
+
+    internal fun parseXnstData(data: JSONObject?, now: Long = System.currentTimeMillis()): Result {
+        val inner = data?.optJSONObject("data") ?: data
+            ?: return Result(false, error = "未获取到菜鸟驿站身份码")
+        val code = inner.optString("identityCode", "").trim()
+        if (!CainiaoStationCode.accepts(code, CainiaoStationCode.SOURCE_H5_XNST)) {
+            return Result(false, error = "未返回有效的 XNST 菜鸟驿站身份码")
+        }
+        return Result(
+            ok = true,
+            code = code,
+            expireAtMs = now + CainiaoStationCode.XNST_WINDOW_MS,
+            source = CainiaoStationCode.SOURCE_H5_XNST,
+        )
+    }
+
+    private fun fetchViaXnstH5(auth: TaobaoAuth): Result {
+        val client = MtopClient(auth.cookieHeader)
+        val res = try {
+            client.call(API_XNST_IDENTITY, "1.0", JSONObject())
+        } catch (_: Exception) {
+            return Result(false, error = "菜鸟驿站网络请求失败，请重试")
+        }
+        if (!res.ok) {
+            if (res.retCode.contains("SESSION") || res.retCode.contains("LOGIN")) {
+                return Result(false, error = "登录已过期，请重新登录菜鸟/淘宝")
+            }
+            return Result(false, error = "菜鸟驿站身份码获取失败（${res.retCode.ifEmpty { "网络异常" }}）")
+        }
+        return parseXnstData(res.json?.optJSONObject("data"))
     }
 
     private fun fetchViaH5(auth: TaobaoAuth): Result {

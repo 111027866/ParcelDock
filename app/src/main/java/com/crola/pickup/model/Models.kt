@@ -170,6 +170,8 @@ data class ModuleConfig(
     /** Offline TOTP seed (`OfflineSeed.toJson()`) and the account it was captured for. */
     val cainiaoTotpSeed: String = "",
     val cainiaoTotpSeedUid: String = "",
+    /** When true, fetch Taobao Cainiao Station miniapp XNST identity barcode instead of CS10/CS80. */
+    val cainiaoStationXnst: Boolean = false,
     /** Auto-fetched PDD global station identity barcode (/api/express_trackbox/generate_identification_code). */
     val pddIdentityCode: String = "",
     val pddIdentityExpireAt: Long = 0L,

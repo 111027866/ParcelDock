@@ -196,6 +196,9 @@ fun PickupApp(
                         activeDetail = null
                         scope.launch { controller.deleteParcel(shown.key) }
                     },
+                    onRefreshAfterEnrich = {
+                        scope.launch { controller.refresh(initial = false, silent = true) }
+                    },
                 )
             }
         }

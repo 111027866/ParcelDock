@@ -3,11 +3,14 @@ package com.crola.pickup.model
 /** Presentation rules shared by the database, the foreground UI and background sync. */
 object CainiaoStationCode {
     const val IMPORT_WINDOW_MS = 2 * 60_000L
+    const val XNST_WINDOW_MS = 3 * 60_000L
     private const val MAX_WINDOW_MS = 30 * 60_000L
     private val shape = Regex("CS[A-Za-z0-9]{18}")
+    private val xnstShape = Regex("XNST[A-Za-z0-9]{16}")
 
     fun isWellFormed(value: String) = shape.matches(value)
-    fun acceptsManual(value: String) = isWellFormed(value) && !value.startsWith("CS20")
+    fun isXnst(value: String) = xnstShape.matches(value)
+    fun acceptsManual(value: String) = (isWellFormed(value) && !value.startsWith("CS20")) || isXnst(value)
 
     /**
      * Outbound code captured from the Cainiao app's own identity response (the code the app
@@ -26,15 +29,19 @@ object CainiaoStationCode {
      * part of this change's file scope.
      */
     const val SOURCE_LOCAL_TOTP = "local_totp"
+    const val SOURCE_H5_XNST = "h5_xnst"
 
     private val stationSources = setOf(
-        "h5_guoguo", "h5_station", "broker", SOURCE_APP, SOURCE_LOCAL_TOTP, "screen_barcode",
+        "h5_guoguo", "h5_station", SOURCE_H5_XNST, "broker", SOURCE_APP, SOURCE_LOCAL_TOTP, "screen_barcode",
     )
 
-    // The Taobao mini-program code was rejected at the user's station. Never edit its prefix.
-    fun accepts(code: String, source: String): Boolean =
-        source in stationSources && isWellFormed(code) && !code.startsWith("CS20") &&
+    // The Taobao mini-program CS20 code was rejected at the user's station. Never edit its prefix.
+    // Campus Cainiao Station miniapp uses 20-char `XNST...` identity codes (`h5_xnst`).
+    fun accepts(code: String, source: String): Boolean = when {
+        source == SOURCE_H5_XNST -> isXnst(code)
+        else -> source in stationSources && isWellFormed(code) && !code.startsWith("CS20") &&
             (source != "screen_barcode" || code.startsWith("CS8"))
+    }
 
     // These are *display* limits. Do not infer validity from a prefix or extend a short TTL.
     fun expiration(raw: Any?, now: Long): Long {
@@ -96,6 +103,8 @@ object CainiaoStationCode {
         ) return null
         if (source == "screen_barcode" && (account != null || until > now + IMPORT_WINDOW_MS)) return null
         if (source.startsWith("h5_") && cfg.cainiaoIdentityUid.isBlank()) return null
+        if (cfg.cainiaoStationXnst && source != SOURCE_H5_XNST) return null
+        if (!cfg.cainiaoStationXnst && source == SOURCE_H5_XNST) return null
         return Display(code, until, source)
     }
 }

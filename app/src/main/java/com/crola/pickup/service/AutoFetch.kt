@@ -146,13 +146,21 @@ object AutoFetch {
                     null
                 } ?: continue
                 if (out.ok) ok++
-                if (out.parcels.isNotEmpty() && db.credentials(Apps.CAINIAO).any { it.uid == row.uid }) {
-                    written += db.upsertParcels(out.parcels)
+                if (db.credentials(Apps.CAINIAO).any { it.uid == row.uid }) {
+                    val filtered = CainiaoFetcher.filterAndMergeNonCainiaoParcels(db, out.parcels)
+                    if (filtered.isNotEmpty()) {
+                        written += db.upsertParcels(filtered)
+                    }
                 }
                 Log.i(TAG, "cainiao ok=${out.ok} parcels=${out.parcels.size}")
             }
             refreshed += ok
             summary.append(" cainiao=").append(cnCreds.size).append("acct/").append(written).append("written")
+            val pddEnriched = runCatching { CainiaoFetcher.enrichPddWaitingParcels(ctx) }.getOrDefault(0)
+            if (pddEnriched > 0) {
+                refreshed += pddEnriched
+                summary.append(" cnEnrich=").append(pddEnriched)
+            }
             val nowMs = System.currentTimeMillis()
             val current = CainiaoStationCode.select(cfg, null, nowMs)
             if (current == null || (current.source.startsWith("h5_") && current.until <= nowMs + 60_000L)) {

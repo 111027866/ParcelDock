@@ -246,7 +246,12 @@ object IngestHandler {
                     parcels.add(cleanP)
                 }
             }
-            val n = db.upsertParcels(ParcelFields.combine(parcels))
+            val combinedParcels = ParcelFields.combine(parcels)
+            val n = db.upsertParcels(combinedParcels)
+            // When any source (e.g. Cainiao Hook) ingests a parcel with a pickup code, propagate
+            // that pickup code and refined station name to matching code-less PDD parcels sharing
+            // the same tracking number so PDD views update immediately too.
+            propagatePickupCodesByTracking(db, combinedParcels, now)
             Bundle().apply {
                 putBoolean("ok", true)
                 putInt("parcels", n)
@@ -257,6 +262,34 @@ object IngestHandler {
         } catch (t: Throwable) {
             Bundle().apply { putBoolean("ok", false); putString("error", t.toString()) }
         }
+    }
+
+    private fun propagatePickupCodesByTracking(db: PickupDb, incoming: List<Parcel>, now: Long) {
+        val donors = incoming.filter { it.trackingNo.isNotBlank() && it.pickupCode.isNotBlank() }
+        if (donors.isEmpty()) return
+        val donorByTrack = HashMap<String, Parcel>()
+        for (d in donors) donorByTrack[d.trackingNo.trim().uppercase()] = d
+        val updates = ArrayList<Parcel>()
+        for (existing in db.parcels(null)) {
+            if (existing.pickupCode.isNotBlank() || existing.trackingNo.isBlank()) continue
+            val donor = donorByTrack[existing.trackingNo.trim().uppercase()] ?: continue
+            if (donor.app == existing.app && donor.accountUid == existing.accountUid) continue
+            val nextStation = if (existing.stationName.isBlank() || existing.stationName == "菜鸟驿站") {
+                donor.stationName.ifBlank { existing.stationName }
+            } else existing.stationName
+            updates.add(
+                existing.copy(
+                    pickupCode = donor.pickupCode,
+                    codeType = "pickup",
+                    stationName = nextStation,
+                    stationAddress = existing.stationAddress.ifBlank { donor.stationAddress },
+                    shelf = existing.shelf.ifBlank { donor.shelf },
+                    carrier = existing.carrier.ifBlank { donor.carrier },
+                    updatedAt = maxOf(existing.updatedAt, now),
+                ),
+            )
+        }
+        if (updates.isNotEmpty()) db.upsertParcels(updates)
     }
 
     /** Accept the displayed station code only. No locally generated fallback. */

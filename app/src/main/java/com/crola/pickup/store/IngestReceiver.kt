@@ -26,6 +26,22 @@ class IngestReceiver : BroadcastReceiver() {
             Log.w("PickupIngest", "receiver: sender uid=$uid rejected")
             return
         }
+        val configKey = intent.getStringExtra(EXTRA_CONFIG_KEY)
+        if (!configKey.isNullOrEmpty()) {
+            val configValue = intent.getStringExtra(EXTRA_CONFIG_VALUE).orEmpty()
+            val pending = goAsync()
+            val appCtx = context.applicationContext
+            worker.execute {
+                try {
+                    PickupDb.get(appCtx).setConfig(configKey, configValue)
+                } catch (t: Throwable) {
+                    Log.w("PickupIngest", "receiver setConfig failed: $t")
+                } finally {
+                    pending.finish()
+                }
+            }
+            return
+        }
         val payload = intent.getStringExtra(EXTRA_PAYLOAD)
         Log.i("PickupIngest", "receiver: uid=$uid payloadLen=${payload?.length ?: -1}")
         val pending = goAsync()
@@ -44,6 +60,8 @@ class IngestReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_INGEST = "io.github.ldxm666.parceldock.action.INGEST"
         const val EXTRA_PAYLOAD = "payload"
+        const val EXTRA_CONFIG_KEY = "configKey"
+        const val EXTRA_CONFIG_VALUE = "configValue"
 
         private val worker = Executors.newSingleThreadExecutor { r ->
             Thread(r, "pickup-ingest").apply { isDaemon = true }

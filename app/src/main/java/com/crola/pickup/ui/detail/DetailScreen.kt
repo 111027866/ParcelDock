@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -55,6 +56,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.crola.pickup.model.Apps
 import com.crola.pickup.model.Parcel
+import com.crola.pickup.standalone.cainiao.CainiaoFetcher
 import com.crola.pickup.ui.ParcelUi
 import com.crola.pickup.ui.accountTitle
 import com.crola.pickup.ui.appColor
@@ -90,7 +93,10 @@ import com.crola.pickup.ui.theme.Radius
 import com.crola.pickup.ui.theme.Space
 import com.crola.pickup.ui.theme.Tokens
 import com.crola.pickup.ui.theme.Type
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val TicketShape = RoundedCornerShape(Radius.hero)
 private val InfoCardShape = RoundedCornerShape(Radius.card)
@@ -104,14 +110,17 @@ fun DetailScreen(
     onBack: () -> Unit,
     onTogglePickedUp: () -> Unit,
     onDelete: (() -> Unit)? = null,
+    onRefreshAfterEnrich: (() -> Unit)? = null,
 ) {
     val parcel = item.parcel
     val c = Tokens.colors
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
     var copied by remember(parcel.key) { mutableStateOf(false) }
     var confirmDelete by remember(parcel.key) { mutableStateOf(false) }
+    var queryingCainiao by remember(parcel.key) { mutableStateOf(false) }
     // PDD dedicated per-parcel scan_code expands automatically; generic waybill barcode stays tidy & collapsible
     // because the universal outbound barcode now lives permanently at the top of Home.
     val isDedicatedPddScanCode = parcel.app == Apps.PDD && parcel.barcode.isNotEmpty()
@@ -237,6 +246,46 @@ fun DetailScreen(
                     toast(context, if (item.isPickedUp) "已恢复为待取件" else "已标记为已取件")
                 },
             )
+
+            // ── Cainiao waybill lookup fallback for code-less unpicked parcels ──────
+            if (!hasCode && !item.isPickedUp && parcel.trackingNo.isNotEmpty()) {
+                Spacer(Modifier.height(10.dp))
+                ActionButton(
+                    label = if (queryingCainiao) "正在通过菜鸟查询取件码…" else "通过菜鸟查取件码",
+                    icon = PickupIcons.OpenExternal,
+                    primary = true,
+                    enabled = !queryingCainiao,
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("trackingNo", parcel.trackingNo))
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        queryingCainiao = true
+                        scope.launch {
+                            val res = withContext(Dispatchers.IO) {
+                                runCatching {
+                                    CainiaoFetcher.enrichSingleParcel(context.applicationContext, parcel, force = true)
+                                }.getOrElse {
+                                    CainiaoFetcher.EnrichResult(
+                                        updated = false,
+                                        cpCode = CainiaoFetcher.guessCpCode(parcel.carrier, parcel.trackingNo),
+                                    )
+                                }
+                            }
+                            queryingCainiao = false
+                            if (res.updated) {
+                                onRefreshAfterEnrich?.invoke()
+                            }
+                            if (res.pickupCode.isNotEmpty()) {
+                                toast(context, "已从菜鸟获取取件码：${res.pickupCode}")
+                            } else {
+                                toast(context, "${res.note}（已复制单号 ${parcel.trackingNo}）")
+                                openCainiaoWaybillLookup(context, parcel.trackingNo, res.cpCode)
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                )
+            }
 
             // ── Optional per-parcel barcode (collapsed by default unless PDD scan_code) ──
             val barcodeText = item.outboundBarcode
@@ -525,5 +574,45 @@ private fun openHost(context: Context, parcel: Parcel) {
     } catch (_: Throwable) {
         toast(context, "无法拉起 ${appLabel(parcel.app)}")
     }
+}
+
+/** Opens Cainiao directly to the waybill detail page (falling back to Cainiao launcher with clipboard ready). */
+private fun openCainiaoWaybillLookup(context: Context, trackingNo: String, cpCode: String) {
+    val uriBuilder = Uri.parse("guoguo://go/logistic").buildUpon()
+        .appendQueryParameter("mailNo", trackingNo)
+        .appendQueryParameter("saveToHistory", "true")
+        .appendQueryParameter("saveToPackageList", "true")
+        .appendQueryParameter("clientQuerySource", "GUOGUOSEARCH")
+    if (cpCode.isNotBlank()) {
+        uriBuilder.appendQueryParameter("cpCode", cpCode)
+    }
+    val deepLink = Intent(Intent.ACTION_VIEW, uriBuilder.build()).apply {
+        setPackage(Apps.PKG_CAINIAO)
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    }
+    try {
+        context.startActivity(deepLink)
+        return
+    } catch (_: Throwable) {
+    }
+    val launch = context.packageManager.getLaunchIntentForPackage(Apps.PKG_CAINIAO)
+    if (launch != null) {
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        try {
+            context.startActivity(launch)
+            return
+        } catch (_: Throwable) {
+        }
+    }
+    val tbLaunch = context.packageManager.getLaunchIntentForPackage("com.taobao.taobao")
+    if (tbLaunch != null) {
+        tbLaunch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        try {
+            context.startActivity(tbLaunch)
+            return
+        } catch (_: Throwable) {
+        }
+    }
+    toast(context, "已复制单号，请到菜鸟或淘宝查询")
 }
 

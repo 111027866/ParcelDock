@@ -323,6 +323,41 @@ private fun ConfigSheetContent(controller: PickupController, onDismiss: () -> Un
             )
         }
 
+        // ── campus cainiao station XNST outbound barcode ───────────────────────────
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("菜鸟驿站身份码（XNST）", style = Type.bodyStrong, color = c.ink)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = "使用淘宝「菜鸟驿站」小程序同款 XNST 条形码（3 分钟自动刷新），适配校园驿站高拍仪",
+                    style = Type.caption,
+                    color = c.inkFaint,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            Switch(
+                checked = config.cainiaoStationXnst,
+                onCheckedChange = { on ->
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    scope.launch {
+                        val msg = controller.setCainiaoStationXnst(context.applicationContext, on)
+                        if (msg.isNotEmpty()) toast(msg)
+                    }
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = c.paper,
+                    checkedTrackColor = c.ink,
+                    checkedBorderColor = Color.Transparent,
+                    uncheckedThumbColor = c.inkFaint,
+                    uncheckedTrackColor = c.surfaceAlt,
+                    uncheckedBorderColor = c.hairline,
+                ),
+            )
+        }
+
         // ── refresh ───────────────────────────────────────────────────────────────
         Row(
             modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),

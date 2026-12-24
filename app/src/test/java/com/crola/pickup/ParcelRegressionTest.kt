@@ -97,6 +97,37 @@ class ParcelRegressionTest {
         assertTrue(p.trackingNo.isEmpty())
     }
 
+    @Test fun cainiaoLightappStringEncodedFeature2AndStationAuthCode() {
+        val data = JSONArray(
+            """[{
+                "mailNo":"9800000000001",
+                "partnerName":"邮政快递包裹",
+                "logisticsStatus":"AGENT_SIGN",
+                "logisticsStatusDesc":"待取件",
+                "feature2":"{\"stationOrderPickUpCode\":\"12-3-4567\",\"stationName\":\"示例菜鸟驿站\"}",
+                "packageStation":{"authCode":"12-3-4567","stationName":"示例菜鸟驿站","stationDeliveryAddress":"示例省^^^示例市^^^示例地址"}
+            },{
+                "mailNo":"9800000000002",
+                "partnerName":"邮政快递包裹",
+                "logisticsStatus":"AGENT_SIGN",
+                "logisticsStatusDesc":"待取件",
+                "feature2":"{\"stationOrderPickUpCode\":\"18-2-0909\",\"postName\":\"示例分站\"}"
+            }]""",
+        )
+        val parsed = ParcelParser.parsePackageList(data, "a", "test", now)
+        assertEquals(2, parsed.size)
+        val first = parsed.first { it.trackingNo == "9800000000001" }
+        assertEquals("12-3-4567", first.pickupCode)
+        assertEquals("示例菜鸟驿站", first.stationName)
+        assertEquals("示例省示例市示例地址", first.stationAddress)
+        val second = parsed.first { it.trackingNo == "9800000000002" }
+        assertEquals("18-2-0909", second.pickupCode)
+        assertEquals("示例分站", second.stationName)
+        assertFalse(com.crola.pickup.standalone.cainiao.CainiaoFetcher.isTaobaoNativeOrder(first))
+        val taobaoNative = first.copy(raw = """{"isTao":"1","pkgSource":"TAOBAO"}""")
+        assertTrue(com.crola.pickup.standalone.cainiao.CainiaoFetcher.isTaobaoNativeOrder(taobaoNative))
+    }
+
     @Test fun hookMultiPackageGroupRetainsTrackinglessRows() {
         val json = """{"combine_list":[{"company_name":"南门驿站","combine_track_list":[
             {"pick_code":"1-2-1111"},{"pick_code":"1-2-2222"}]}]}"""

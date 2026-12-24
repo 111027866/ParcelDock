@@ -122,4 +122,34 @@ class StationCodeTest {
         }
         assertNull(StationBarcodeReader.read(300, 100, IntArray(30_000) { -1 }))
     }
+
+    @Test fun xnstStationIdentityModeParsesIsolatesAndEncodesCleanly() {
+        val xnst = "XNST0000000000000001"
+        val payload = JSONObject().put("data", JSONObject().put("identityCode", xnst).put("accountName", "tb_test"))
+        val parsed = CainiaoOutbound.parseXnstData(payload, now)
+        assertTrue(parsed.ok)
+        assertEquals(xnst, parsed.code)
+        assertEquals(Station.SOURCE_H5_XNST, parsed.source)
+        assertEquals(now + Station.XNST_WINDOW_MS, parsed.expireAtMs)
+
+        val xnstCfg = ModuleConfig(
+            cainiaoIdentityCode = xnst,
+            cainiaoIdentityExpireAt = now + Station.XNST_WINDOW_MS,
+            cainiaoIdentityUid = "test",
+            cainiaoIdentitySource = Station.SOURCE_H5_XNST,
+            cainiaoStationXnst = true,
+        )
+        assertEquals(xnst, Station.select(xnstCfg, "test", now)?.code)
+        // Turning off XNST mode hides cached XNST code; turning on XNST mode hides cached CS10 code.
+        assertNull(Station.select(xnstCfg.copy(cainiaoStationXnst = false), "test", now))
+        assertNull(Station.select(current.copy(cainiaoStationXnst = true), "test", now))
+
+        val modules = Code128B.modules(xnst)
+        val width = (modules.size + 24) * 3
+        val pixels = IntArray(width * 86) {
+            if (modules.getOrNull((it % width) / 3 - 12) == 1) 0xFF000000.toInt() else -1
+        }
+        val image = BinaryBitmap(HybridBinarizer(RGBLuminanceSource(width, 86, pixels)))
+        assertEquals(xnst, Code128Reader().decode(image).text)
+    }
 }

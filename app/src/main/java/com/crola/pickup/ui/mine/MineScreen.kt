@@ -501,6 +501,29 @@ fun MineScreen(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(Modifier.weight(1f)) {
+                            Text("菜鸟驿站身份码（XNST）", style = Type.bodyStrong, color = c.ink)
+                            Text("淘宝菜鸟驿站同款条形码 · 3 分钟自动刷新", style = Type.caption, color = c.inkFaint)
+                        }
+                        Spacer(Modifier.width(10.dp))
+                        MinimalSwitch(
+                            checked = config.cainiaoStationXnst,
+                            onCheckedChange = { on ->
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                scope.launch {
+                                    val msg = controller.setCainiaoStationXnst(appCtx, on)
+                                    if (msg.isNotEmpty()) toast(msg)
+                                }
+                            },
+                        )
+                    }
+                    CardDivider()
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
                             Text("重新读取数据库", style = Type.bodyStrong, color = c.ink)
                             Text("LSPosed API 102 · 仅存本机", style = Type.caption, color = c.inkFaint)
                         }

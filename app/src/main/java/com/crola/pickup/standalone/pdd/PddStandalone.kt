@@ -1389,7 +1389,10 @@ object PddStandalone {
                 )
             }
         }
-        if (out.any { it.parcels > 0 }) IngestHandler.notifyDataChanged(ctx)
+        val enriched = runCatching {
+            com.crola.pickup.standalone.cainiao.CainiaoFetcher.enrichPddWaitingParcels(ctx)
+        }.getOrDefault(0)
+        if (out.any { it.parcels > 0 } || enriched > 0) IngestHandler.notifyDataChanged(ctx)
         val cfg = db.config()
         if (onlyUid == null && cfg.pddOutboundCode.isBlank() && cfg.pddIdentityExpireAt <= System.currentTimeMillis() + 60_000L) {
             runCatching { fetchIdentityCode(ctx) }

@@ -63,18 +63,34 @@ object ParcelParser {
         return ParcelFields.combine(out)
     }
 
+    private fun optEmbeddedJson(o: JSONObject, key: String): JSONObject? {
+        val obj = o.optJSONObject(key)
+        if (obj != null) return obj
+        val raw = o.optString(key).trim()
+        if (!raw.startsWith("{")) return null
+        return runCatching { JSONObject(raw) }.getOrNull()
+    }
+
     private fun packageToParcel(o: JSONObject, uid: String, label: String, now: Long): Parcel? {
         val st = o.optJSONObject("packageStation")
-        val feat = o.optJSONObject("feature")
+        val feat = optEmbeddedJson(o, "feature")
+        val feat2 = optEmbeddedJson(o, "feature2")
         val tracking = ParcelFields.trackingFrom(o, TRACK_KEYS).ifEmpty { ParcelFields.trackingFrom(st) }
-        val stationName = firstNonBlank(st?.optString("stationName"), st?.optString("siteName"),
-            st?.optString("postBrandName"), text(o, STATION_NAME_KEYS))
+        val stationName = firstNonBlank(
+            st?.optString("stationName"),
+            st?.optString("siteName"),
+            feat2?.optString("stationName"),
+            feat2?.optString("postName"),
+            st?.optString("postBrandName"),
+            text(o, STATION_NAME_KEYS),
+        )
         val pickup = ParcelFields.pickupValue(st?.opt("authCode"))
             .ifEmpty { ParcelFields.pickupFrom(st) }
             .ifEmpty { ParcelFields.pickupFrom(feat) }
+            .ifEmpty { ParcelFields.pickupFrom(feat2) }
             .ifEmpty { ParcelFields.pickupFrom(o, PICKUP_KEYS) }
             .ifEmpty {
-                listOf("latestDesc", "lastLogisticsDetail", "logisticsDesc", "desc")
+                listOf("latestDesc", "lastLogisticsDetail", "lastLogisticDetail", "logisticsDesc", "desc")
                     .firstNotNullOfOrNull { k ->
                         ParcelFields.extractPickupFromText(o.optString(k)).ifEmpty { null }
                     }.orEmpty()

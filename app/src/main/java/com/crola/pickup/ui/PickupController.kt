@@ -137,6 +137,7 @@ class PickupController(
         val label = when (display.source) {
             "manual" -> "手动录入"
             "screen_barcode" -> "截屏条码"
+            CainiaoStationCode.SOURCE_H5_XNST -> "菜鸟驿站码"
             CainiaoStationCode.SOURCE_LOCAL_TOTP -> "菜鸟离线码"
             "broker", "hook_passive" -> "菜鸟 App"
             else -> "菜鸟在线码"
@@ -284,6 +285,18 @@ class PickupController(
         withContext(Dispatchers.IO) { db.setConfig("auto_fetch", if (on) "1" else "0") }
     }
 
+    suspend fun setCainiaoStationXnst(ctx: Context, on: Boolean): String {
+        if (config.cainiaoStationXnst == on) return ""
+        config = config.copy(cainiaoStationXnst = on)
+        withContext(Dispatchers.IO) { db.setConfig("cainiao_station_xnst", if (on) "1" else "0") }
+        return refreshCainiaoOutbound(
+            ctx,
+            allowBrokerFallback = !on,
+            brokerTimeoutMs = 1_800L,
+            forceRefresh = true,
+        )
+    }
+
     suspend fun savePhone(raw: String): PhoneResult {
         val digits = raw.filter { it.isDigit() }
         if (digits.isNotEmpty() && digits.length < 7) return PhoneResult.Invalid(digits.length)
@@ -418,6 +431,8 @@ class PickupController(
             if (uid != selectedCainiaoUid) return "账号已切换"
             if (res.ok && res.code.isNotEmpty() && res.expireAtMs > System.currentTimeMillis()) {
                 when {
+                    res.source == CainiaoStationCode.SOURCE_H5_XNST ->
+                        "已切为菜鸟驿站身份码（XNST）"
                     res.source == CainiaoStationCode.SOURCE_LOCAL_TOTP && previous?.code == res.code ->
                         "离线 CS80 码有效中（每10分钟自动换码）"
                     res.source == CainiaoStationCode.SOURCE_LOCAL_TOTP ->
@@ -494,10 +509,12 @@ class PickupController(
             val tn = ui.parcel.trackingNo.trim().uppercase()
             if (tn.isEmpty()) continue
             val choices = byTrack.getOrPut(tn) { ArrayList() }
-            val index = choices.singleOrNull { idx ->
-                val prev = out[idx].parcel
-                prev.app != ui.parcel.app || prev.accountUid == ui.accountUid
-            }
+            val index = choices
+                .filter { idx ->
+                    val prev = out[idx].parcel
+                    prev.app != ui.parcel.app || prev.accountUid == ui.accountUid
+                }
+                .maxByOrNull { idx -> richnessScore(out[idx]) }
             if (index == null) choices.add(i) else merge(index, i)
         }
         val byCode = out.indices.filter { !merged[it] && out[it].pickupCode.isNotEmpty() }

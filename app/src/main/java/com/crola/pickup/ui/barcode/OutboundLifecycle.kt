@@ -29,7 +29,7 @@ internal fun currentOutboundInfo(
     val cfg = controller.config
     val enabled = visible && !controller.loading
     LaunchedEffect(owner, controller, channel, enabled, controller.selectedUid, controller.credentials,
-        cfg.cainiaoCustomOutbound, cfg.pddOutboundCode) {
+        cfg.cainiaoCustomOutbound, cfg.cainiaoStationXnst, cfg.pddOutboundCode) {
         if (!enabled) return@LaunchedEffect
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (isActive) {

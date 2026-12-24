@@ -173,7 +173,9 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                     val count = runCatching {
                         val list = CainiaoFetcher.fetch(auth)
                         if (!list.ok || db.credentials("cainiao").none { it.uid == uid }) return@runCatching null
-                        val written = db.upsertParcels(list.parcels)
+                        val filtered = CainiaoFetcher.filterAndMergeNonCainiaoParcels(db, list.parcels)
+                        val written = db.upsertParcels(filtered)
+                        runCatching { CainiaoFetcher.enrichPddWaitingParcels(app) }
                         IngestHandler.notifyDataChanged(app)
                         written
                     }.getOrNull()
@@ -333,7 +335,8 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                         if (db.credentials("cainiao").none { it.uid == row.uid }) continue
                         if (outcome.ok) {
                             db.upsertAccount("cainiao", row.uid, outcome.auth.label, "", now)
-                            written = db.upsertParcels(outcome.parcels)
+                            val filtered = CainiaoFetcher.filterAndMergeNonCainiaoParcels(db, outcome.parcels)
+                            written = db.upsertParcels(filtered)
                             totalWritten += written
                             completed++
                         }
@@ -347,6 +350,8 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                 val idRes = runCatching {
                     CainiaoOutbound.fetchIdentityCode(app, preferredUid = preferredUid, allowBrokerFallback = false)
                 }.getOrNull()
+                val enriched = runCatching { CainiaoFetcher.enrichPddWaitingParcels(app, force = true) }.getOrDefault(0)
+                if (enriched > 0) lines.add("已通过菜鸟补全 $enriched 条拼多多取件码")
                 lines.add(if (idRes?.ok == true) "菜鸟出库码已同步" else idRes?.error ?: "出库码未同步")
                 IngestHandler.notifyDataChanged(app)
                 Triple(lines, totalWritten, completed == rows.size && idRes?.ok == true)

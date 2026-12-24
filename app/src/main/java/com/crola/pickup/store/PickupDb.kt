@@ -1169,6 +1169,12 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
 
     fun deleteParcel(key: String) = dismissParcel(key)
 
+    /** Removes a parcel row without blacklisting it in dismissed_parcels (used to clear cross-app query duplicates). */
+    fun removeParcelRow(key: String): Int {
+        if (key.isEmpty()) return 0
+        return writableDatabase.delete("parcels", "pkey = ?", arrayOf(key))
+    }
+
     fun accounts(): List<AccountRow> {
         val out = ArrayList<AccountRow>()
         val c = readableDatabase.rawQuery(
@@ -1246,6 +1252,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
             cainiaoScreenExpireAt = map["cainiao_screen_expire_at"]?.toLongOrNull() ?: 0L,
             cainiaoTotpSeed = map["cainiao_totp_seed"].orEmpty(),
             cainiaoTotpSeedUid = map["cainiao_totp_seed_uid"].orEmpty(),
+            cainiaoStationXnst = (map["cainiao_station_xnst"] ?: "0") == "1",
             pddIdentityCode = map["pdd_identity_code"] ?: "",
             pddIdentityExpireAt = map["pdd_identity_expire_at"]?.toLongOrNull() ?: 0L,
             pddOutboundCode = map["pdd_outbound_code"] ?: "",

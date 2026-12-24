@@ -199,11 +199,25 @@ object StoreClient {
         worker.execute {
             try {
                 val ctx = context() ?: return@execute
-                val extras = Bundle().apply {
-                    putString("key", key)
-                    putString("value", value)
+                val done = try {
+                    val extras = Bundle().apply {
+                        putString("key", key)
+                        putString("value", value)
+                    }
+                    ctx.contentResolver.call(URI, "setConfig", null, extras) != null
+                } catch (_: Throwable) {
+                    false
                 }
-                ctx.contentResolver.call(URI, "setConfig", null, extras)
+                if (!done) {
+                    // Android 11+ package visibility blocks ContentProvider from hooked processes;
+                    // mirror ingest() and fall back to an explicit broadcast to IngestReceiver.
+                    val i = Intent(ACTION_INGEST)
+                        .setClassName(MODULE_PKG, RECEIVER)
+                        .putExtra("configKey", key)
+                        .putExtra("configValue", value)
+                    i.addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+                    ctx.sendBroadcast(i)
+                }
             } catch (_: Throwable) {
             }
         }
