@@ -37,7 +37,9 @@ object CainiaoFetcher {
      */
     const val API_LIST_PDS = "mtop.cainiao.lpc.packageservice.queryPdsPackageDataList"
     const val API_LIST_LIGHTAPP = "mtop.cainiao.lpc.packageservice.querypackagelist.lightapp.get"
-    const val API_SEARCH = "mtop.cainiao.nbopen.miniapp.package.search"
+    const val API_MINIAPP_SEARCH = "mtop.cainiao.nbopen.miniapp.package.search"
+    const val API_SEARCH = API_MINIAPP_SEARCH
+    const val API_LOGISTICS_DETAIL = "mtop.cainiao.logisticsdetail.packages.pid.orderCode.mailNo.get"
     const val API_ADD_BATCH = "mtop.cainiao.lpc.packageinputservice.querypack.add.batch"
     const val API_VERIFY_MAILNO = "mtop.cainiao.nbpickup.recommend.checkmailnoverify"
     const val API_BY_MAILNO = "mtop.cainiao.lpc.packageservice.query.packageListByMailNo"
@@ -128,7 +130,7 @@ object CainiaoFetcher {
             val page = JSONObject()
                 .put("pageSize", 40)
                 .put("currentPage", 1)
-                .put("needTemporality", false)
+                .put("needTemporality", true)
                 .put("needDynInfo", info.toString().replace('"', '\''))
             val r = client.call(API_LIST_PDS, API_LIST_VERSION, page)
             tokenIssued = tokenIssued || r.tokenIssued
@@ -147,7 +149,7 @@ object CainiaoFetcher {
                     val next = JSONObject()
                         .put("pageSize", 40)
                         .put("currentPage", p)
-                        .put("needTemporality", false)
+                        .put("needTemporality", true)
                         .put("needDynInfo", info.toString().replace('"', '\''))
                     val rp = client.call(API_LIST_PDS, API_LIST_VERSION, next)
                     tokenIssued = tokenIssued || rp.tokenIssued
@@ -825,5 +827,40 @@ object CainiaoFetcher {
             carrier = a.carrier.ifEmpty { b.carrier },
             status = a.status.ifEmpty { b.status },
         )
+    }
+
+    /**
+     * Queries Cainiao's H5 waybill search & logistics detail endpoints for one active tracking number.
+     * Covers cross-platform parcels (e.g. PDD/Douyin/JD) delivered to a Cainiao Station even when
+     * `queryPdsPackageDataList` omits them (`inPackageList=false`), and detects real-time station
+     * arrival (`AGENT_SIGN` -> 待取件) or sign-off (`SIGN` -> 已签收).
+     */
+    fun enrichTracking(
+        auth: TaobaoAuth,
+        trackingNo: String,
+        sharedClient: MtopClient? = null,
+    ): Parcel? {
+        val tn = ParcelFields.tracking(trackingNo)
+        if (tn.isEmpty() || !auth.hasLogin) return null
+        val client = sharedClient ?: MtopClient(auth.cookieHeader)
+        val now = System.currentTimeMillis()
+        val pieces = ArrayList<Parcel>(2)
+        runCatching {
+            val sRes = client.call(API_MINIAPP_SEARCH, "1.0", JSONObject().put("mailNo", tn))
+            if (sRes.ok) {
+                ParcelParser.parseMiniappSearch(sRes.json, tn, auth.uid, auth.label, now)?.let { pieces.add(it) }
+            }
+        }
+        runCatching {
+            val dRes = client.call(
+                API_LOGISTICS_DETAIL,
+                "1.0",
+                JSONObject().put("mailNo", tn).put("appName", "GUOGUO"),
+            )
+            if (dRes.ok) {
+                ParcelParser.parseDetailMailNo(dRes.json, tn, auth.uid, auth.label, now)?.let { pieces.add(it) }
+            }
+        }
+        return ParcelFields.combine(pieces).firstOrNull()
     }
 }
