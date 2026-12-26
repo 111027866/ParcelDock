@@ -71,7 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.crola.pickup.model.Apps
 import com.crola.pickup.model.Parcel
-import com.crola.pickup.standalone.cainiao.CainiaoFetcher
+import com.crola.pickup.service.TaobaoParcels
 import com.crola.pickup.ui.ParcelUi
 import com.crola.pickup.ui.accountTitle
 import com.crola.pickup.ui.appColor
@@ -107,10 +107,11 @@ private val StripShape = RoundedCornerShape(14.dp)
 @Composable
 fun DetailScreen(
     item: ParcelUi,
+    sourceRows: List<Parcel>,
     onBack: () -> Unit,
     onTogglePickedUp: () -> Unit,
     onDelete: (() -> Unit)? = null,
-    onRefreshAfterEnrich: (() -> Unit)? = null,
+    onChanged: suspend () -> Unit = {},
 ) {
     val parcel = item.parcel
     val c = Tokens.colors
@@ -196,6 +197,8 @@ fun DetailScreen(
                     struck = item.isPickedUp,
                     state = item.state,
                 )
+                val lookup = TaobaoParcels.target(parcel, sourceRows, System.currentTimeMillis())
+                StationLookup(lookup, onChanged)
                 if (parcel.stationAddress.isNotEmpty() || parcel.shelf.isNotEmpty()) {
                     Spacer(Modifier.height(12.dp))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -247,45 +250,8 @@ fun DetailScreen(
                 },
             )
 
-            // ── Cainiao waybill lookup fallback for code-less unpicked parcels ──────
-            if (!hasCode && !item.isPickedUp && parcel.trackingNo.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                ActionButton(
-                    label = if (queryingCainiao) "正在通过菜鸟查询取件码…" else "通过菜鸟查取件码",
-                    icon = PickupIcons.OpenExternal,
-                    primary = true,
-                    enabled = !queryingCainiao,
-                    onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("trackingNo", parcel.trackingNo))
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                        queryingCainiao = true
-                        scope.launch {
-                            val res = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    CainiaoFetcher.enrichSingleParcel(context.applicationContext, parcel, force = true)
-                                }.getOrElse {
-                                    CainiaoFetcher.EnrichResult(
-                                        updated = false,
-                                        cpCode = CainiaoFetcher.guessCpCode(parcel.carrier, parcel.trackingNo),
-                                    )
-                                }
-                            }
-                            queryingCainiao = false
-                            if (res.updated) {
-                                onRefreshAfterEnrich?.invoke()
-                            }
-                            if (res.pickupCode.isNotEmpty()) {
-                                toast(context, "已从菜鸟获取取件码：${res.pickupCode}")
-                            } else {
-                                toast(context, "${res.note}（已复制单号 ${parcel.trackingNo}）")
-                                openCainiaoWaybillLookup(context, parcel.trackingNo, res.cpCode)
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                )
-            }
+            Spacer(Modifier.height(14.dp))
+            ParcelExtras(parcel, onChanged)
 
             // ── Optional per-parcel barcode (collapsed by default unless PDD scan_code) ──
             val barcodeText = item.outboundBarcode

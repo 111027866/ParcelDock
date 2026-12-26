@@ -20,6 +20,7 @@
         <!-- Resolve Cainiao, PDD and Taobao public launcher entries on Android 11+. -->
         <package android:name="com.cainiao.wireless" />
         <package android:name="com.xunmeng.pinduoduo" />
+        <!-- Allow resolving the user's explicitly requested Taobao mini-program link. -->
         <package android:name="com.taobao.taobao" />
     </queries>
 
