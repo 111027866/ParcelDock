@@ -12,14 +12,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Hook installer for 拼多多 (com.xunmeng.pinduoduo, v8.28.0).
+ * Hook installer for 拼多多 (com.xunmeng.pinduoduo, v8.28.0 / v8.34.0+).
  *
  * Hook points (see recon/pdd.md):
  *  - CommonCallback.parseResponseString / parseResponseStringWrapper (all HttpCall JSON bodies)
  *  - qx1.o.i2(JSONArray) order-page pickup-code Lego card
- *  - q1.e.j(...) login event. The hot UID getter is never intercepted.
+ *  - q1.e.j(...) / q1.e.k(...) login event. The hot UID getter is never intercepted.
  *
- * Obfuscated names (q1.e, qx1.o) are pinned to v8.28.0; every hook is installed
+ * Obfuscated names (q1.e, qx1.o) vary across PDD releases; every hook is installed
  * independently and a missing class only logs a warning.
  */
 object PddHooks {
@@ -29,6 +29,7 @@ object PddHooks {
     private const val CB_CLASS = "com.xunmeng.pinduoduo.basekit.http.callback.CommonCallback"
     private const val CARD_HOLDER = "qx1.o"
     private const val PDD_USER = "q1.e"
+    private const val PDD_USER_ADAPTER = "com.xunmeng.pinduoduo.adapter_sdk.utils.PDDUser"
 
     @Volatile private var userXMethod: java.lang.reflect.Method? = null
     @Volatile private var userDMethod: java.lang.reflect.Method? = null
@@ -478,31 +479,59 @@ object PddHooks {
             module.log(Log.WARN, TAG, "PDD user class missing: $t")
             null
         }
-        val dMethod = try {
-            userCls?.getDeclaredMethod("D")
+        val adapterUserCls = try {
+            Class.forName(PDD_USER_ADAPTER, false, cl)
         } catch (_: Throwable) {
             null
         }
-        val rMethod = try {
-            userCls?.getDeclaredMethod("R")
-        } catch (_: Throwable) {
-            null
+        fun staticStringGetter(cls: Class<*>?, vararg names: String): java.lang.reflect.Method? {
+            if (cls == null) return null
+            for (name in names) {
+                val m = try {
+                    cls.getDeclaredMethod(name)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (m != null &&
+                    java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                    m.returnType == String::class.java
+                ) {
+                    return m
+                }
+            }
+            return null
         }
-        userDMethod = dMethod
-        userRMethod = rMethod
+        // PDD v8.28.0 uses q1.e.{D, R, X}, while v8.34.0 shifted them to q1.e.{F, T, Z}
+        // (with D/R/X now returning long/int/q1.f). Prefer the unobfuscated adapter_sdk
+        // getters for uid/nickname and verify static String return types on q1.e fallbacks.
+        userDMethod = staticStringGetter(userCls, "D", "F")
+        userRMethod = staticStringGetter(adapterUserCls, "getNickName") ?: staticStringGetter(userCls, "R", "T")
+        userXMethod = staticStringGetter(adapterUserCls, "getUserUid") ?: staticStringGetter(userCls, "X", "Z")
         if (userCls != null) {
             try {
-                // Resolve once for the existing background read. Leave normal getter calls untouched.
-                userXMethod = userCls.getDeclaredMethod("X")
-            } catch (_: NoSuchMethodException) {
-                userXMethod = null
-            }
-            try {
-                val j = userCls.getDeclaredMethod(
-                    "j",
-                    String::class.java, String::class.java, String::class.java, String::class.java, Boolean::class.javaPrimitiveType,
+                val loginParams = arrayOf<Class<*>>(
+                    String::class.java,
+                    String::class.java,
+                    String::class.java,
+                    String::class.java,
+                    java.lang.Boolean.TYPE,
                 )
-                module.hook(j).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                val loginMethod = arrayOf("j", "k").firstNotNullOfOrNull { name ->
+                    try {
+                        userCls.getDeclaredMethod(name, *loginParams).takeIf {
+                            java.lang.reflect.Modifier.isStatic(it.modifiers) && it.returnType == java.lang.Void.TYPE
+                        }
+                    } catch (_: NoSuchMethodException) {
+                        null
+                    }
+                } ?: userCls.declaredMethods.firstOrNull { m ->
+                    val mod = m.modifiers
+                    java.lang.reflect.Modifier.isStatic(mod) &&
+                        java.lang.reflect.Modifier.isSynchronized(mod) &&
+                        m.returnType == java.lang.Void.TYPE &&
+                        m.parameterTypes.contentEquals(loginParams)
+                } ?: throw NoSuchMethodException("q1.e.j/k(String, String, String, String, boolean)")
+                module.hook(loginMethod).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
                     val r = chain.proceed()
                     // (access_token, uid, uin, login_time, bool) — never log access_token.
                     val tokenArg = (chain.getArg(0) as? String).orEmpty().trim()
@@ -516,9 +545,9 @@ object PddHooks {
                     }
                     r
                 }
-                out.add("q1.e.j(login)")
+                out.add("q1.e.${loginMethod.name}(login)")
             } catch (t: Throwable) {
-                module.log(Log.WARN, TAG, "q1.e.j hook skipped: $t")
+                module.log(Log.WARN, TAG, "q1.e login hook skipped: $t")
             }
         }
         // Account supplier: pure lock-free in-memory read (never recurses into q1.e.X() or does
@@ -578,9 +607,10 @@ object PddHooks {
     }
 
     /**
-     * Reads `(uid, accessToken, nickname)` from PDD's in-memory `q1.e` (`D()` / `R()`, and `X()`
-     * ONLY when [allowInvokeX] is true and guarded against re-entrancy), falling back to
-     * plaintext `pinUserFile` only when memory lacks uid or token.
+     * Reads `(uid, accessToken, nickname)` from PDD's in-memory user getters (adapter_sdk
+     * `PDDUser` / `q1.e`, with UID getter invoked ONLY when [allowInvokeX] is true and guarded
+     * against re-entrancy), falling back to plaintext `pinUserFile` only when memory lacks uid
+     * or token.
      */
     private fun readAppSession(
         fallbackUid: String = "",
