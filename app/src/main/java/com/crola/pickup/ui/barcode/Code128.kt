@@ -72,7 +72,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.crola.pickup.capture.FloatingCaptureController
 import com.crola.pickup.model.CainiaoStationCode
 import com.crola.pickup.ui.OutboundChannel
 import com.crola.pickup.ui.OutboundCodeInfo
@@ -395,8 +394,6 @@ fun GlobalOutboundCard(
         animationSpec = tween(Motion.quick),
         label = "outboundChevron",
     )
-    val context = LocalContext.current
-
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -569,7 +566,7 @@ fun GlobalOutboundCard(
                         )
                         Text(
                             text = if (channel == OutboundChannel.CAINIAO) {
-                                "登录淘宝可同步，也可去菜鸟首页亮码"
+                                "登录淘宝后自动获取，临近到期时刷新"
                             } else {
                                 "已登录拼多多可自动同步，与菜鸟出库码独立"
                             },
@@ -586,27 +583,17 @@ fun GlobalOutboundCard(
                         onClick = onRefreshCode,
                     )
                     Spacer(Modifier.width(6.dp))
-                    MiniPillAction(label = "录入", dark = false, onClick = onEditCode)
+                    if (channel == OutboundChannel.CAINIAO) {
+                        val context = LocalContext.current
+                        MiniPillAction(label = "淘宝登录", dark = false) {
+                            context.startActivity(android.content.Intent(context, com.crola.pickup.standalone.StandaloneActivity::class.java))
+                        }
+                    } else {
+                        MiniPillAction(label = "录入", dark = false, onClick = onEditCode)
+                    }
                 }
             }
         }
-        if (channel == OutboundChannel.CAINIAO && expanded) {
-            StationShortcut { openCainiaoStation(context) }
-        }
-    }
-}
-
-@Composable
-internal fun StationShortcut(onClick: () -> Unit) {
-    val context = LocalContext.current
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text("菜鸟 App 当次条码", style = Type.caption, color = PlateInkSoft, modifier = Modifier.weight(1f))
-        MiniPillAction("识别原码", dark = true) { FloatingCaptureController.requestStation(context) }
-        Spacer(Modifier.width(6.dp))
-        MiniPillAction("打开菜鸟", dark = false, onClick = onClick)
     }
 }
 
@@ -702,7 +689,6 @@ private fun SpinningMiniRefresh(tint: Color) {
 @Composable
 fun FullscreenBarcodeDialog(
     info: OutboundCodeInfo,
-    showShortcuts: Boolean = true,
     onDismiss: () -> Unit,
 ) {
     val c = Tokens.colors
@@ -856,9 +842,6 @@ fun FullscreenBarcodeDialog(
                     Spacer(Modifier.height(4.dp))
                     Text("${info.expireLabel} · 屏幕已提亮", style = Type.caption, color = PlateInkSoft)
                 }
-                if (showShortcuts && info.channel == OutboundChannel.CAINIAO) {
-                    StationShortcut { openCainiaoStation(context) }
-                }
                 Spacer(Modifier.height(20.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     ActionButton(
@@ -898,7 +881,7 @@ fun EditOutboundCodeDialog(
     var text by remember(channel, currentValue) { mutableStateOf(currentValue) }
     val title = if (channel == OutboundChannel.CAINIAO) "设置菜鸟出库码" else "设置拼多多出库码"
     val hint = if (channel == OutboundChannel.CAINIAO) {
-        "请录入菜鸟当前的 20 位出库码。仅临时展示 2 分钟，留空恢复自动同步。"
+        "支持淘宝内菜鸟的 XNST 码和菜鸟 App 的 CS80 码。请粘贴完整原码，最多展示 2 分钟，留空恢复自动同步。"
     } else {
         "与菜鸟出库码独立使用；可粘贴拼多多出库码，或用悬浮识码自动抓取。"
     }
@@ -908,7 +891,7 @@ fun EditOutboundCodeDialog(
             val message = if (text.trim().startsWith("CS20")) {
                 "旧版淘宝码已停用，请在菜鸟首页查看当前出库码"
             } else {
-                "请输入 CS 开头的 20 位完整出库码"
+                "请输入淘宝 XNST 加 15 位数字，或菜鸟 CS80 开头的 20 位原码"
             }
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         } else onSave(text.trim())

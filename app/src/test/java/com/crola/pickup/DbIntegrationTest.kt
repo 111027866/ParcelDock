@@ -84,6 +84,22 @@ class DbIntegrationTest {
         assertNull(CainiaoStationCode.select(db.config(), null, now))
     }
 
+    @Test fun lateTaobaoRepliesCannotOverwritePreferredCodeOrCrossLoginBoundary() {
+        val source = CainiaoStationCode.SOURCE_TAOBAO_PAGE
+        val preferred = "XNST" + "0".repeat(15)
+        val fallback = "CS10" + "0".repeat(15) + "A"
+        val until = now + 60_000
+        db.upsertCredential(Apps.CAINIAO, "A", "mock", "taobao_cookie", now)
+        assertTrue(db.saveCainiaoCode(preferred, until, source, "A", now))
+        assertFalse(db.saveCainiaoCode(fallback, until, "h5_guoguo", "A", now))
+        assertEquals(preferred, CainiaoStationCode.select(db.config(), "A", now)?.code)
+        db.deleteAccount(Apps.CAINIAO, "A")
+        db.upsertCredential(Apps.CAINIAO, "A", "new", "taobao_cookie", now + 1)
+        assertFalse(db.saveCainiaoCode(preferred, until, source, "A", now))
+        assertNull(CainiaoStationCode.select(db.config(), "A", now))
+        assertTrue(db.saveCainiaoCode(preferred, until, source, "A", now + 1))
+    }
+
     @Test fun rejectedSourcesNeverReplaceAnActiveCode() {
         val current = "CS80" + "0".repeat(15) + "A"
         val old = "CS20" + "0".repeat(15) + "C"

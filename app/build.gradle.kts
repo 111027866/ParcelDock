@@ -4,6 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val isolatedTest = providers.gradleProperty("isolatedTest").orNull == "true"
+
 android {
     namespace = "com.crola.pickup"
     compileSdk = 36
@@ -12,8 +14,10 @@ android {
         applicationId = "io.github.ldxm666.parceldock"
         minSdk = 28
         targetSdk = 35
-        versionCode = 10011
-        versionName = "1.0.5"
+        versionCode = 10014
+        versionName = "1.0.6"
+        if (isolatedTest) applicationIdSuffix = ".qrcheck"
+        manifestPlaceholders["launcherLabel"] = if (isolatedTest) "取件码助手·测试" else "@string/app_name"
         // Match existing arm64-v8a jniLibs and drop ~29 MB of unused x86/x86_64/32-bit ML Kit libs.
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -60,6 +64,7 @@ android {
     packaging {
         resources {
             excludes += setOf("META-INF/*.kotlin_module")
+            if (isolatedTest) excludes += "META-INF/xposed/**"
         }
     }
 }

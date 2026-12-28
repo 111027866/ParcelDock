@@ -17,10 +17,12 @@
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
 
     <queries>
+        <package android:name="com.xunmeng.pinduoduo" />
         <!-- Resolve Cainiao's public launcher entry on Android 11+. -->
         <package android:name="com.cainiao.wireless" />
         <!-- Allow resolving the user's explicitly requested Taobao mini-program link. -->
         <package android:name="com.taobao.taobao" />
+        <package android:name="com.taobao.idlefish" />
     </queries>
 
     <application
@@ -28,7 +30,7 @@
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
-        android:label="@string/app_name"
+        android:label="${launcherLabel}"
         android:description="@string/app_desc"
         android:supportsRtl="true"
         android:enableOnBackInvokedCallback="true"
@@ -94,6 +96,12 @@
             android:exported="false"
             android:windowSoftInputMode="adjustResize"
             android:label="京东快递登录" />
+
+        <activity
+            android:name=".standalone.xianyu.XianyuActivity"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:label="闲鱼登录" />
 
         <activity
             android:name=".standalone.douyin.DouyinStandaloneActivity"

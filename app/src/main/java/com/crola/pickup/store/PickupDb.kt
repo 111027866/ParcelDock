@@ -22,6 +22,8 @@ data class CredentialRow(
     val kind: String,
     val updatedAt: Long,
     val label: String,
+    // Only web sign-ins use this field. Their cookies stay in WebView, never in token.
+    val webProfile: String = "",
 )
 
 data class AccountRow(
@@ -91,6 +93,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
         db.execSQL("INSERT OR IGNORE INTO config(k, v) VALUES('auto_fetch', '1')")
         installV12(db)
         CainiaoViews.install(db)
+        installPddWeb(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -157,6 +160,12 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
             }
             pruneExpiredInternal(db, System.currentTimeMillis())
         }
+        if (oldVersion < 15) installPddWeb(db)
+    }
+
+    private fun installPddWeb(db: SQLiteDatabase) {
+        db.execSQL("""CREATE TABLE IF NOT EXISTS pdd_web(
+            uid TEXT PRIMARY KEY NOT NULL, profile TEXT UNIQUE NOT NULL, updated_at INTEGER NOT NULL)""")
     }
 
     private fun installV12(db: SQLiteDatabase) {
@@ -307,12 +316,12 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
 
     /** Source rows remain available to their own account filters. Enrich only exact, unambiguous waybills. */
     private fun linkStationRows(db: SQLiteDatabase, now: Long) {
-        val all = db.rawQuery("""SELECT $COLUMNS FROM parcels WHERE tracking_no<>'' AND app IN ('pdd','cainiao')
+        val all = db.rawQuery("""SELECT $COLUMNS FROM parcels WHERE tracking_no<>'' AND app IN ('pdd','cainiao','xianyu')
             AND tracking_no COLLATE NOCASE IN (SELECT tracking_no FROM parcels WHERE tracking_no<>''
-            AND app IN ('pdd','cainiao') GROUP BY tracking_no COLLATE NOCASE HAVING COUNT(DISTINCT app)=2)""", null)
+            AND app IN ('pdd','cainiao','xianyu') GROUP BY tracking_no COLLATE NOCASE HAVING COUNT(DISTINCT app)=2)""", null)
             .use { c -> buildList { while (c.moveToNext()) add(readParcel(c)) } }
         for (rows in all.groupBy { it.trackingNo.uppercase() }.values) {
-            val order = rows.singleOrNull { it.app == Apps.PDD } ?: continue
+            val order = rows.singleOrNull { it.app == Apps.PDD || it.app == Apps.XIANYU } ?: continue
             val station = rows.singleOrNull { it.app == Apps.CAINIAO } ?: continue
             if (order.phoneTail.isNotBlank() && station.phoneTail.isNotBlank() && order.phoneTail != station.phoneTail) continue
             writeStationResult(db, order, station, now)
@@ -749,11 +758,83 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
         writableDatabase.delete("credentials", "app = ? AND uid = ?", arrayOf(app, uid))
     }
 
+    fun pddWebLogins(): List<CredentialRow> = readableDatabase.rawQuery(
+        """SELECT w.uid,w.profile,w.updated_at,COALESCE(a.label,'') FROM pdd_web w
+           LEFT JOIN accounts a ON a.app='pdd' AND a.uid=w.uid ORDER BY w.updated_at DESC""", null,
+    ).use { rows ->
+        buildList {
+            while (rows.moveToNext()) add(CredentialRow(
+                Apps.PDD, rows.getString(0), "", "pdd_web", rows.getLong(2), rows.getString(3), rows.getString(1),
+            ))
+        }
+    }
+
+    /** One independent browser profile per account. Never replace the App credential of the same UID. */
+    fun savePddWebLogin(uid: String, profile: String, now: Long, saveRows: () -> Unit = {}): String? = write { db ->
+        require(uid.matches(Regex("[1-9][0-9]{0,31}")) && profile.isNotBlank())
+        val prior = pddWebLogins()
+        require(prior.none { it.webProfile == profile && it.uid != uid })
+        upsertAccount(Apps.PDD, uid, "", "", now)
+        db.execSQL("INSERT OR REPLACE INTO pdd_web(uid,profile,updated_at) VALUES(?,?,?)",
+            arrayOf(uid, profile, now))
+        saveRows()
+        prior.singleOrNull { it.uid == uid && it.webProfile != profile }?.webProfile
+    }
+
+    fun deletePddWebLogin(row: CredentialRow): Boolean = write { db ->
+        val deleted = db.delete("pdd_web", "uid=? AND profile=? AND updated_at=?",
+            arrayOf(row.uid, row.webProfile, row.updatedAt.toString())) == 1
+        if (deleted && getConfig("pdd_identity_uid") == row.uid) clearPddIdentity(db)
+        deleted
+    }
+
+    fun savePddIdentity(code: String, until: Long, uid: String = "") = write { db ->
+        for ((key, value) in listOf("pdd_identity_code" to code, "pdd_identity_expire_at" to until.toString(),
+            "pdd_identity_uid" to uid)) {
+            db.execSQL("INSERT OR REPLACE INTO config(k,v) VALUES(?,?)", arrayOf(key, value))
+        }
+    }
+
+    private fun clearPddIdentity(db: SQLiteDatabase) {
+        db.delete("config", "k IN ('pdd_identity_code','pdd_identity_expire_at','pdd_identity_uid')", null)
+    }
+
+    /** A completed network request must not resurrect an account deleted or re-authorized in flight. */
+    internal fun withPddWebLogin(row: CredentialRow, action: () -> Unit): Boolean = write { db ->
+        val current = db.rawQuery("SELECT 1 FROM pdd_web WHERE uid=? AND profile=? AND updated_at=?",
+            arrayOf(row.uid, row.webProfile, row.updatedAt.toString())).use { it.moveToFirst() }
+        if (current) action()
+        current
+    }
+
     /** Re-point rows from [fromUid] to [toUid], then drop the old account row. */
     fun mergeAccount(app: String, fromUid: String, toUid: String) = write { db ->
         val target = AccountDirectory.resolve(db, app, toUid)
         AccountDirectory.move(db, app, fromUid, target)
         foldDuplicateShipments(db)
+    }
+
+    /** A local session marker only. Browser secrets stay in the dedicated WebView profile. */
+    internal fun saveXianyuWeb(uid: String, rows: List<Parcel>, allowNewLogin: Boolean): Boolean = write {
+        val existing = credentials(Apps.XIANYU).singleOrNull()
+        if (existing?.uid != uid && (existing != null || !allowNewLogin)) return@write false
+        require(uid.isNotBlank() && rows.all { it.app == Apps.XIANYU && it.accountUid == uid })
+        val now = System.currentTimeMillis()
+        if (existing == null) {
+            upsertCredential(Apps.XIANYU, uid, "", com.crola.pickup.standalone.xianyu.XianyuOrders.KIND, now)
+        }
+        upsertAccount(Apps.XIANYU, uid, com.crola.pickup.standalone.xianyu.XianyuOrders.LABEL, "", now)
+        upsertParcels(rows)
+        true
+    }
+
+    internal fun importXianyu(row: Parcel): Boolean = write {
+        require(row.app == Apps.XIANYU && row.trackingNo.isNotEmpty() && ParcelFields.tracking(row.trackingNo) == row.trackingNo)
+        if (isDismissed(row.key, row.app, row.trackingNo)) return@write false
+        upsertParcels(listOf(row))
+        if (parcels(row.accountUid).none { it.app == row.app && it.trackingNo == row.trackingNo }) return@write false
+        upsertAccount(row.app, row.accountUid, row.accountLabel, "", row.updatedAt)
+        true
     }
 
     fun upsertParcels(parcels: List<Parcel>): Int {
@@ -1016,7 +1097,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
                 if (AccountDirectory.reconcile(db, app)) foldDuplicateShipments(db)
             }
             if (Apps.CAINIAO in touched) CainiaoViews.discover(db) { loadAllForMatch(db) }
-            if (Apps.PDD in touched || Apps.CAINIAO in touched) linkStationRows(db, System.currentTimeMillis())
+            if (Apps.PDD in touched || Apps.CAINIAO in touched || Apps.XIANYU in touched) linkStationRows(db, System.currentTimeMillis())
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -1651,12 +1732,15 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
             cainiaoTotpSeedUid = map["cainiao_totp_seed_uid"].orEmpty(),
             pddIdentityCode = map["pdd_identity_code"] ?: "",
             pddIdentityExpireAt = map["pdd_identity_expire_at"]?.toLongOrNull() ?: 0L,
+            pddIdentityUid = map["pdd_identity_uid"].orEmpty(),
             pddOutboundCode = map["pdd_outbound_code"] ?: "",
         )
     }
 
     /** Keep the code, origin, account and deadline together. Never mirror codes into shared prefs. */
-    fun saveCainiaoCode(code: String, until: Long, source: String, uid: String = ""): Boolean {
+    fun saveCainiaoCode(
+        code: String, until: Long, source: String, uid: String = "", expectedLoginAt: Long? = null,
+    ): Boolean {
         val manual = source == "manual"
         if (manual) {
             if (code.isNotEmpty() && !CainiaoStationCode.acceptsManual(code)) return false
@@ -1667,10 +1751,18 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
             val now = System.currentTimeMillis()
             if (code.isNotEmpty() && until <= now) return false
             if (source.startsWith("h5_") && (uid.isBlank() || !db.rawQuery(
-                    "SELECT 1 FROM credentials WHERE app = ? AND uid = ?",
+                    "SELECT updated_at FROM credentials WHERE app = ? AND uid = ?",
                     arrayOf(Apps.CAINIAO, uid),
-                ).use { it.moveToFirst() })
+                ).use { it.moveToFirst() && (expectedLoginAt == null || it.getLong(0) == expectedLoginAt) })
             ) return false
+            // Background compatibility requests can finish after the foreground page.
+            if (!manual && source != "screen_barcode" && !CainiaoStationCode.isPreferred(code) &&
+                uid == getConfig("cainiao_identity_uid") &&
+                (getConfig("cainiao_identity_expire_at").toLongOrNull() ?: 0) > now &&
+                CainiaoStationCode.isPreferred(getConfig("cainiao_identity_code"))
+            ) return false
+            if (source == CainiaoStationCode.SOURCE_TAOBAO_LIVE &&
+                until > now + CainiaoStationCode.LIVE_DISPLAY_MS) return false
             if ((manual || source == "screen_barcode") && until > now + CainiaoStationCode.IMPORT_WINDOW_MS) return false
             fun put(key: String, value: String) {
                 db.execSQL("INSERT OR REPLACE INTO config(k,v) VALUES(?,?)", arrayOf(key, value))
@@ -1736,6 +1828,10 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
             db.delete("account_aliases", "app=? AND (alias=? OR canonical=?)", arrayOf(app, uid, uid))
             db.delete("parcels", "app = ? AND account_uid = ?", arrayOf(app, uid))
             db.delete("accounts", "app = ? AND uid = ?", arrayOf(app, uid))
+            if (app == Apps.PDD) {
+                db.delete("pdd_web", "uid=?", arrayOf(uid))
+                if (getConfig("pdd_identity_uid") == uid) clearPddIdentity(db)
+            }
             if (app == Apps.CAINIAO && uid.removePrefix("cn:") != "web") {
                 val cached = config()
                 // The offline TOTP seed belongs to one account: drop it with that account too.
@@ -1760,6 +1856,9 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
         try {
             db.delete("parcels", null, null)
             db.delete("accounts", null, null)
+            db.delete("pdd_web", null, null)
+            clearPddIdentity(db)
+            db.delete("config", "k = 'pdd_access_token'", null)
             db.delete("account_aliases", null, null)
             db.delete("parcel_covers", null, null)
             clearCainiaoCodes(db)
@@ -1785,7 +1884,7 @@ class PickupDb(private val ctx: Context) : SQLiteOpenHelper(ctx, NAME, null, VER
 
     companion object {
         const val NAME = "pickup.db"
-        const val VERSION = 14
+        const val VERSION = 15
         private const val COLUMNS = "pkey, app, account_uid, account_label, pickup_code, barcode, code_type, " +
             "station, address, carrier, tracking_no, phone_tail, shelf, status, updated_at, raw, purchase, note, cover_id"
         private const val CODE_TOMBSTONE_MS = 14L * ParcelTime.DAY_MS

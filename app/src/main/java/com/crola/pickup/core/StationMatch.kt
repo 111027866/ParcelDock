@@ -12,11 +12,11 @@ object StationMatch {
     fun tentative(p: Parcel): Boolean = p.app == Apps.PDD && p.pickupCode.isBlank() &&
         p.status.trim().uppercase() in generic && !personal.containsMatchIn(p.raw)
 
-    fun needsCode(p: Parcel, now: Long): Boolean = p.app == Apps.PDD &&
+    fun needsCode(p: Parcel, now: Long): Boolean = (p.app == Apps.PDD || p.app == Apps.XIANYU) &&
         (tentative(p) || ParcelFields.awaitingPickup(p.status) || p.status in setOf("已到站", "已到达", "到达驿站")) &&
         canQuery(p, now)
 
-    fun canVerify(p: Parcel, now: Long): Boolean = p.app in setOf(Apps.PDD, Apps.CAINIAO) &&
+    fun canVerify(p: Parcel, now: Long): Boolean = p.app in setOf(Apps.PDD, Apps.CAINIAO, Apps.XIANYU) &&
         p.pickupCode.isNotBlank() && !ParcelFields.collected(p.status) &&
         canQuery(p.copy(pickupCode = ""), now)
 
@@ -35,7 +35,7 @@ object StationMatch {
         val signed = ParcelFields.collected(item.status)
         val ready = !signed && (ParcelFields.awaitingPickup(item.status) || code.isNotEmpty())
         if (!signed && !ready) return null
-        if (order.app == Apps.PDD && signed && item.updatedAt < order.updatedAt - ParcelTime.DAY_MS) return null
+        if (order.app in setOf(Apps.PDD, Apps.XIANYU) && signed && item.updatedAt < order.updatedAt - ParcelTime.DAY_MS) return null
         return order.copy(
             status = if (signed) "已签收" else "待取件",
             pickupCode = if (signed) "" else code,

@@ -1,30 +1,13 @@
 package com.crola.pickup.standalone.pdd
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
-import android.graphics.Bitmap
 import android.provider.Settings
 import android.util.Log
-import android.webkit.CookieManager
-import android.webkit.JsResult
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import androidx.webkit.UserAgentMetadata
-import androidx.webkit.WebSettingsCompat
-import androidx.webkit.WebViewCompat
-import androidx.webkit.WebViewFeature
 import com.crola.pickup.core.JsonScan
 import com.crola.pickup.core.ParcelFields
 import com.crola.pickup.core.PddFacts
-import com.crola.pickup.hook.DeviceProfile
 import com.crola.pickup.model.Parcel
-import com.crola.pickup.standalone.WebProfiles
-import com.crola.pickup.standalone.h5.H5ResponseBridge
 import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.store.ParcelTime
 import com.crola.pickup.store.PickupDb
@@ -52,7 +35,7 @@ import java.util.Locale
  * 注意：
  *  - track 必须 GET；POST 会返回 {"error_code":"9990"}。
  *  - H5 登录的 PDDAccessToken 与 App AccessToken 不等效，打 App API 返回 40001。
- *    因此 H5 登录只保留作实验入口；真正可用的是 credentials 里的 App token。
+ *    新网页登录由 PddWebSync 处理，独立于这里的 App 凭证和旧版 H5 记录。
  *  - 该账号目前 12 个已发货订单全部已取件，pick_code/cabinet_info/sign_code_info 为 null；
  *    字段结构已确认，拿到“待取件”订单时即会填充。
  */
@@ -60,86 +43,14 @@ object PddStandalone {
 
     const val APP = "pdd"
     const val PKG = "com.xunmeng.pinduoduo"
-    const val H5_LOGIN_URL = "https://mobile.yangkeduo.com/login.html?from=https%3A%2F%2Fmobile.yangkeduo.com%2Fpersonal.html"
-    const val H5_PERSONAL_URL = "https://mobile.yangkeduo.com/personal.html"
     const val H5_ORDERS_URL = "https://mobile.yangkeduo.com/orders.html"
 
     private const val API = "https://api.pinduoduo.com"
     private const val H5_PROXY_API = "https://mobile.yangkeduo.com/proxy/api"
     private const val UA = "Pinduoduo/8.28.0"
-    private const val H5_MOBILE_UA =
-        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
-
-    /**
-     * Same Chrome build, reported as an Android tablet. Chrome on Android tablets omits the
-     * "Mobile" token from the UA — that token is the standard signal an H5 page uses to pick
-     * the phone flow, so dropping it is what makes mobile.yangkeduo.com treat this WebView as
-     * a pad and (per the user's report) open a session that coexists with the phone app login.
-     *
-     * 机型名与 Android 版本都从 [DeviceProfile] 取：版本沿用真机 Build.VERSION.RELEASE，
-     * 与 PDD App 进程里被改写的 Build 字段保持同一台设备，不会出现「UA 说 Android 14、真机是 15」。
-     */
-    val H5_TABLET_UA: String =
-        "Mozilla/5.0 (Linux; Android ${DeviceProfile.androidRelease()}; ${DeviceProfile.MODEL}) " +
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-
-    /** 与 UA 里 Chrome/124.0.0.0 对应的完整版本号（Client Hints 用）。 */
-    private const val H5_CHROME_FULL_VERSION = "124.0.6367.82"
-
-    /**
-     * 平板指纹 JS：在页面脚本之前执行，把 navigator / screen / devicePixelRatio 覆盖成
-     * Pixel Tablet 的值（2560x1600 @2x = 800x1280 CSS px），让 PDD 前端算出来的 _nano_fp
-     * 与 UA / Client Hints 落在同一类设备上。
-     *
-     * 故意不覆盖 window.innerWidth / innerHeight —— 那两个由 WebView 真实宽度决定，硬改会让
-     * 布局与真实视口脱节；screen.* 比 innerWidth 大在平板的分屏 / 小窗场景下同样成立。
-     */
-    private const val H5_TABLET_FP_JS = """(function(){
-  try {
-    var def = function (o, p, g) {
-      try { Object.defineProperty(o, p, { get: g, configurable: true, enumerable: true }); } catch (e) {}
-    };
-    var N = Navigator.prototype;
-    def(N, 'platform', function () { return 'Linux armv8l'; });
-    def(N, 'maxTouchPoints', function () { return 5; });
-    def(N, 'hardwareConcurrency', function () { return 8; });
-    def(N, 'deviceMemory', function () { return 8; });
-    def(N, 'webdriver', function () { return false; });
-    var S = Screen.prototype;
-    def(S, 'width', function () { return 800; });
-    def(S, 'height', function () { return 1280; });
-    def(S, 'availWidth', function () { return 800; });
-    def(S, 'availHeight', function () { return 1280; });
-    def(S, 'colorDepth', function () { return 24; });
-    def(S, 'pixelDepth', function () { return 24; });
-    def(window, 'devicePixelRatio', function () { return 2; });
-    try {
-      if (navigator.userAgentData) {
-        def(navigator.userAgentData, 'mobile', function () { return false; });
-        def(navigator.userAgentData, 'platform', function () { return 'Android'; });
-      }
-    } catch (e) {}
-  } catch (e) {}
-})();"""
-
-    /** Flip to false to fall back to the pre-tablet phone identity for the whole H5 layer. */
-    private const val H5_TABLET_SPOOF = true
-
-    /**
-     * Identity the H5 layer presents to mobile.yangkeduo.com: the login WebView and the H5
-     * proxy API requests. The App API identity ([UA], [PddSigner]) is a different,
-     * Pinduoduo-native identity and is deliberately left untouched.
-     */
-    private val H5_BROWSER_UA: String = if (H5_TABLET_SPOOF) H5_TABLET_UA else H5_MOBILE_UA
-
-    private val H5_COOKIE_URLS = listOf(
-        "https://mobile.yangkeduo.com/",
-        "https://mobile.yangkeduo.com/login.html",
-        "https://mobile.yangkeduo.com/personal.html",
-        "https://mobile.yangkeduo.com/orders.html",
-        "https://yangkeduo.com/",
-        "https://m.pinduoduo.com/",
-    )
+    // Only used for legacy H5 rows. New web sessions use the system WebView.
+    private const val H5_BROWSER_UA =
+        "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
 
     data class Session(
         val accessToken: String,
@@ -197,41 +108,6 @@ object PddStandalone {
     fun androidId(ctx: Context): String =
         Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID) ?: ""
 
-    /**
-     * Cookie store the PDD H5 login page lives in: the dedicated "parceldock_pdd" WebView profile
-     * when the device WebView supports multiple profiles, otherwise the shared store (the old
-     * behaviour). Reads and writes must use the same store, so callers that bound a WebView pass
-     * the manager they got from [WebProfiles.bind].
-     */
-    fun h5CookieManager(): CookieManager =
-        WebProfiles.cookieManager(WebProfiles.PDD) ?: CookieManager.getInstance()
-
-    /**
-     * 从当前 WebView 的 Cookie 读 PDD H5 会话（扫描全部 yangkeduo/pinduoduo 域）。
-     */
-    fun readH5Session(cm: CookieManager = h5CookieManager()): Session? {
-        val map = LinkedHashMap<String, String>()
-        for (url in H5_COOKIE_URLS) {
-            val cookie = try {
-                cm.getCookie(url)
-            } catch (_: Throwable) {
-                null
-            } ?: continue
-            for (part in cookie.split(";")) {
-                val i = part.indexOf('=')
-                if (i > 0) {
-                    val k = part.substring(0, i).trim()
-                    val v = part.substring(i + 1).trim()
-                    if (k.isNotEmpty() && v.isNotEmpty() && !map.containsKey(k)) map[k] = v
-                }
-            }
-        }
-        val token = map["PDDAccessToken"].orEmpty()
-        if (token.isEmpty()) return null
-        val uid = map["pdd_user_id"].orEmpty().ifEmpty { "h5_" + sha1Short(token) }
-        return Session(token, uid, map["pdd_user_uin"].orEmpty(), "h5")
-    }
-
     /** Extracts a PDD H5 login session directly from intercepted login/verification JSON responses. */
     fun parseH5SessionFromJson(raw: String): Session? {
         if (!raw.contains("access_token") && !raw.contains("PDDAccessToken")) return null
@@ -250,180 +126,6 @@ object PddStandalone {
             Session(token, uid, uin, "h5")
         } catch (_: Throwable) {
             null
-        }
-    }
-
-    /**
-     * H5 登录 WebView 入口：
-     *  - 以平板浏览器标识打开页面（[H5_TABLET_UA]），让 mobile.yangkeduo.com 按平板发会话，
-     *    从而与手机 App 的登录并行而不是互相顶号；
-     *  - 同页再叠 Client Hints 元数据与 documentStart 指纹 JS（navigator / screen / devicePixelRatio），
-     *    让 UA、Sec-CH-UA-* 与 JS 读到的屏幕参数三者说的是同一台平板；
-     *  - Cookie 走 [cm]（多 profile 支持时是 "parceldock_pdd" 独立 cookie 库）；
-     *  - 指定 `?from=personal.html` 回跳目标并配置完整 WebChromeClient / MixedContent；
-     *  - 同时挂载只读 XHR/fetch 监听，即使验证码通过后前端未跳转也能第一时间捕获登录凭证。
-     */
-    @SuppressLint("SetJavaScriptEnabled")
-    fun setupH5Login(
-        web: WebView,
-        cm: CookieManager = h5CookieManager(),
-        onSession: (Session?) -> Unit,
-    ) {
-        cm.setAcceptCookie(true)
-        // A profile cookie manager is not required to honour the per-WebView third-party flag;
-        // the PDD cookies are first-party for mobile.yangkeduo.com either way.
-        runCatching { cm.setAcceptThirdPartyCookies(web, true) }
-        web.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            loadWithOverviewMode = true
-            useWideViewPort = true
-            javaScriptCanOpenWindowsAutomatically = true
-            setSupportMultipleWindows(false)
-            allowContentAccess = true
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            cacheMode = WebSettings.LOAD_DEFAULT
-            // Tablet identity: same wide-viewport flags a pad WebView uses, plus the pad UA.
-            userAgentString = H5_BROWSER_UA
-        }
-        // 深一层平板伪装：Client Hints（Sec-CH-UA-Mobile: ?0）与 UA 对齐 + 页面脚本前的指纹 JS。
-        // 两者都按 WebView 能力探测，老 WebView 不支持就静默跳过，不影响登录流程。
-        var documentStartJs = false
-        if (H5_TABLET_SPOOF) {
-            applyTabletClientHints(web)
-            documentStartJs = applyTabletFingerprint(web)
-            Log.i("PddH5Login", "tablet spoof: ua=1 hints=1 docStartJs=$documentStartJs")
-        }
-        H5ResponseBridge.attach(web, onJsonResponse = { _, body ->
-            val fromJson = parseH5SessionFromJson(body)
-            if (fromJson != null) {
-                web.post { onSession(fromJson) }
-            } else {
-                cm.flush()
-                readH5Session(cm)?.let { s -> web.post { onSession(s) } }
-            }
-        })
-        web.webChromeClient = object : WebChromeClient() {
-            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                result?.confirm()
-                return true
-            }
-
-            override fun onJsConfirm(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                result?.confirm()
-                return true
-            }
-
-            override fun onCloseWindow(window: WebView?) {
-                cm.flush()
-                val s = readH5Session(cm)
-                if (s != null) {
-                    onSession(s)
-                } else {
-                    web.loadUrl(H5_PERSONAL_URL)
-                }
-            }
-        }
-        web.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                val url = request?.url?.toString() ?: return false
-                val http = url.startsWith("http://", true) || url.startsWith("https://", true)
-                if (!http) {
-                    Log.i("PddH5Login", "blocked non-http url scheme: ${url.take(80)}")
-                    // If PDD tried to bounce back via pinduoduo:// after verification, check cookies immediately.
-                    cm.flush()
-                    readH5Session(cm)?.let { onSession(it) }
-                    return true
-                }
-                return false
-            }
-
-            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                super.onPageStarted(view, url, favicon)
-                // 老 WebView 没有 DOCUMENT_START_SCRIPT：退回到页面刚开始加载时补注一次。
-                // defineProperty 可重复调用，重复注入不会报错。
-                if (H5_TABLET_SPOOF && !documentStartJs) {
-                    runCatching { view?.evaluateJavascript(H5_TABLET_FP_JS, null) }
-                }
-            }
-
-            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
-                super.onReceivedError(view, request, error)
-                if (request?.isForMainFrame == true) {
-                    Log.w("PddH5Login", "main frame error: ${error?.description}")
-                }
-            }
-
-            override fun onPageFinished(view: WebView?, url: String?) {
-                super.onPageFinished(view, url)
-                cm.flush()
-                H5ResponseBridge.inject(view)
-                onSession(readH5Session(cm))
-            }
-        }
-        web.loadUrl(H5_LOGIN_URL)
-    }
-
-    /**
-     * Client Hints（Sec-CH-UA-Mobile / Platform / Platform-Version / Model / Architecture）与平板 UA 对齐。
-     * 只设 UA 字符串的话，Chrome 仍会在请求头里发 `Sec-CH-UA-Mobile: ?1`（手机），与 UA 自相矛盾 ——
-     * 这本身就是一条现成的「UA 被改过」的检测信号。WebView 不支持 USER_AGENT_METADATA 时直接跳过。
-     */
-    private fun applyTabletClientHints(web: WebView) {
-        val supported = runCatching {
-            WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)
-        }.getOrDefault(false)
-        if (!supported) return
-        try {
-            val brands = listOf(
-                UserAgentMetadata.BrandVersion.Builder()
-                    .setBrand("Google Chrome")
-                    .setMajorVersion("124")
-                    .setFullVersion(H5_CHROME_FULL_VERSION)
-                    .build(),
-                UserAgentMetadata.BrandVersion.Builder()
-                    .setBrand("Chromium")
-                    .setMajorVersion("124")
-                    .setFullVersion(H5_CHROME_FULL_VERSION)
-                    .build(),
-                UserAgentMetadata.BrandVersion.Builder()
-                    .setBrand("Not-A.Brand")
-                    .setMajorVersion("99")
-                    .setFullVersion("99.0.0.0")
-                    .build(),
-            )
-            val meta = UserAgentMetadata.Builder()
-                .setBrandVersionList(brands)
-                .setFullVersion(H5_CHROME_FULL_VERSION)
-                .setPlatform("Android")
-                .setPlatformVersion(DeviceProfile.androidRelease() + ".0.0")
-                .setArchitecture("arm")
-                .setModel(DeviceProfile.MODEL)
-                .setMobile(false)
-                .setBitness(64)
-                .setWow64(false)
-                .build()
-            WebSettingsCompat.setUserAgentMetadata(web.settings, meta)
-        } catch (t: Throwable) {
-            Log.w("PddH5Login", "ua metadata skipped: ${t.javaClass.simpleName}")
-        }
-    }
-
-    /**
-     * 挂上 [H5_TABLET_FP_JS]：支持 DOCUMENT_START_SCRIPT 时用 documentStart 注入（页面脚本之前执行）；
-     * 返回 false 表示没挂上，调用方在 onPageStarted 里用 evaluateJavascript 兜底。
-     */
-    private fun applyTabletFingerprint(web: WebView): Boolean {
-        val supported = runCatching {
-            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
-        }.getOrDefault(false)
-        if (!supported) return false
-        return try {
-            WebViewCompat.addDocumentStartJavaScript(web, H5_TABLET_FP_JS, setOf("*"))
-            true
-        } catch (t: Throwable) {
-            Log.w("PddH5Login", "documentStart js skipped: ${t.javaClass.simpleName}")
-            false
         }
     }
 
@@ -539,9 +241,8 @@ object PddStandalone {
                 body = body,
                 h5Cookie = buildH5Cookie(token, uid),
             )
-            if (h5Resp.code in 200..299 && h5Resp.json != null && h5Resp.json.optInt("error_code", 0) != 40001) {
-                return h5Resp
-            }
+            // A failed web authorization must never be retried against the App transport.
+            return h5Resp
         }
         var appResp = rawRequest(
             method = method,
@@ -851,6 +552,7 @@ object PddStandalone {
                     val subSn = sub.optString("order_sn").trim()
                     if (subSn.isEmpty() || subSn == sn) continue
                     val merged = JSONObject(sub.toString())
+                    if (sn.isNotBlank() && merged.optString("parent_order_sn").isBlank()) merged.put("parent_order_sn", sn)
                     for (inherit in listOf("express_hint", "extra_info", "shipping_status", "order_time", "shipping_time", "receive_time", "order_status_prompt")) {
                         if (!merged.has(inherit) && o.has(inherit)) merged.put(inherit, o.opt(inherit))
                     }
@@ -1325,7 +1027,7 @@ object PddStandalone {
      * 安全合并写库：新结果 pick_code 为空时保留 DB 里已有的非空取件码；
      * 不删任何已有行，不覆盖其他账号。
      */
-    private fun storeMerged(db: PickupDb, uid: String, label: String, list: List<Parcel>) {
+    internal fun storeMerged(db: PickupDb, uid: String, label: String, list: List<Parcel>) {
         val oldList = db.parcels(uid).filter { it.app == APP }
         val oldByKey = oldList.associateBy { it.key }
         val oldByTrack = oldList.filter { it.trackingNo.isNotEmpty() }.associateBy { it.trackingNo }
@@ -1374,12 +1076,16 @@ object PddStandalone {
      * Hook-first priority: live App AccessToken (`pdd_access_token` / Hook credential) is ALWAYS
      * tried before any H5 fallback token so stale/kicked H5 rows never shadow the real App session.
      */
-    fun fetchIdentityCode(ctx: Context): IdentityCodeResult {
+    fun fetchIdentityCode(ctx: Context, onlyUid: String? = null): IdentityCodeResult {
         val db = PickupDb.get(ctx)
-        val hookTok = db.getConfig("pdd_access_token").trim()
+        val web = db.pddWebLogins().firstOrNull { onlyUid == null || it.uid == onlyUid }
+        val hookTok = if (onlyUid == null) db.getConfig("pdd_access_token").trim() else ""
         val creds = db.credentials(APP)
-            .filter { it.token.isNotEmpty() }
+            .filter { it.token.isNotEmpty() && (onlyUid == null || it.uid == onlyUid) }
             .sortedBy { kindPriority(it.kind) }
+        if (web != null && creds.none { isHookAppKind(it.kind) } && hookTok.isEmpty()) {
+            return PddWebSync.identity(ctx, web)
+        }
         val tokens = ArrayList<Triple<String, String, Boolean>>() // (uid, token, preferH5)
         val seen = HashSet<String>()
         for (c in creds) {
@@ -1397,7 +1103,7 @@ object PddStandalone {
             }
         }
         if (tokens.isEmpty()) {
-            return IdentityCodeResult(ok = false, error = "请先在拼多多 App 登录（通过 Hook 自动同步）")
+            return IdentityCodeResult(ok = false, error = "请先在「我的」登录拼多多")
         }
         val etag = effectiveEtag(ctx)
         val anti = makeAntiToken(ctx, etag)
@@ -1425,8 +1131,7 @@ object PddStandalone {
                 val expireMills = result?.optLong("expire_mills", 600_000L)?.coerceAtLeast(60_000L) ?: 600_000L
                 val expireAt = System.currentTimeMillis() + expireMills
                 val mobileDesc = result?.optJSONObject("mobile_info")?.optString("mobile_info_desc").orEmpty()
-                db.setConfig("pdd_identity_code", code)
-                db.setConfig("pdd_identity_expire_at", expireAt.toString())
+                db.savePddIdentity(code, expireAt, uid)
                 IngestHandler.notifyDataChanged(ctx)
                 return IdentityCodeResult(
                     ok = true,
@@ -1440,7 +1145,7 @@ object PddStandalone {
             }
             lastErr = errMsg
         }
-        return IdentityCodeResult(ok = false, error = lastErr)
+        return web?.let { PddWebSync.identity(ctx, it) } ?: IdentityCodeResult(ok = false, error = lastErr)
     }
 
     internal fun kindPriority(kind: String): Int = when {
@@ -1473,53 +1178,59 @@ object PddStandalone {
                 appEnv,
                 ctx,
             )
-            val combineList = resp.json?.optJSONObject("result")?.optJSONArray("combine_list") ?: return out
-            val now = System.currentTimeMillis()
-            for (i in 0 until combineList.length()) {
-                val group = combineList.optJSONObject(i) ?: continue
-                val station = group.optString("company_name")
-                val address = group.optString("address")
-                val tracks = group.optJSONArray("combine_track_list") ?: continue
-                for (j in 0 until tracks.length()) {
-                    val item = tracks.optJSONObject(j) ?: continue
-                    val code = ParcelFields.pickupFrom(item)
-                        .ifEmpty { ParcelFields.pickupFrom(item, listOf("verify_code", "verifyCode", "code")) }
-                    val tn = ParcelFields.trackingFrom(item)
-                    val sn = item.optString("order_sn").trim()
-                    // Only treat entries that actually carry a waiting pickup code as waiting-pickup.
-                    if (code.isEmpty()) continue
-                    val itemStatusDesc = item.optString("status_desc").ifEmpty { item.optString("status_text") }.trim()
-                    val resolvedStatus = if (itemStatusDesc.isNotEmpty() && !itemStatusDesc.all { it.isDigit() }) {
-                        itemStatusDesc
-                    } else {
-                        "待取件"
-                    }
-                    val key = if (sn.isNotEmpty()) "pdd:$sn" else "pdd:tb:$tn:$code"
-                    out.add(
-                        Parcel(
-                            key = key,
-                            app = APP,
-                            accountUid = session.uid,
-                            accountLabel = label,
-                            pickupCode = code,
-                            barcode = "",
-                            codeType = "pickup_code",
-                            stationName = station,
-                            stationAddress = address,
-                            carrier = item.optString("shipping_name"),
-                            trackingNo = tn,
-                            phoneTail = "",
-                            shelf = "",
-                            status = resolvedStatus,
-                            updatedAt = now,
-                            raw = item.toString().take(3000),
-                            purchase = com.crola.pickup.model.Purchase.from(item),
-                        )
-                    )
-                }
-            }
+            val groups = resp.json?.optJSONObject("result")?.optJSONArray("combine_list") ?: return out
+            return parseCabinet(groups, session.uid, label)
         } catch (t: Throwable) {
-            Log.w("PddStandalone", "trackbox waiting fetch failed: ${t.message}")
+            Log.w("PddStandalone", "trackbox waiting fetch failed: ${t.javaClass.simpleName}")
+        }
+        return out
+    }
+
+    internal fun parseCabinet(combineList: JSONArray, uid: String, label: String): List<Parcel> {
+        val out = ArrayList<Parcel>()
+        val now = System.currentTimeMillis()
+        for (i in 0 until combineList.length()) {
+            val group = combineList.optJSONObject(i) ?: continue
+            val station = group.optString("company_name")
+            val address = group.optString("address")
+            val tracks = group.optJSONArray("combine_track_list") ?: continue
+            for (j in 0 until tracks.length()) {
+                val item = tracks.optJSONObject(j) ?: continue
+                val code = ParcelFields.pickupFrom(item)
+                    .ifEmpty { ParcelFields.pickupFrom(item, listOf("verify_code", "verifyCode", "code")) }
+                val tn = ParcelFields.trackingFrom(item)
+                val sn = item.optString("order_sn").trim()
+                // Only treat entries that actually carry a waiting pickup code as waiting-pickup.
+                if (code.isEmpty()) continue
+                val itemStatusDesc = item.optString("status_desc").ifEmpty { item.optString("status_text") }.trim()
+                val resolvedStatus = if (itemStatusDesc.isNotEmpty() && !itemStatusDesc.all { it.isDigit() }) {
+                    itemStatusDesc
+                } else {
+                    "待取件"
+                }
+                val key = if (sn.isNotEmpty()) "pdd:$sn" else "pdd:tb:$tn:$code"
+                out.add(
+                    Parcel(
+                        key = key,
+                        app = APP,
+                        accountUid = uid,
+                        accountLabel = label,
+                        pickupCode = code,
+                        barcode = "",
+                        codeType = "pickup_code",
+                        stationName = station,
+                        stationAddress = address,
+                        carrier = item.optString("shipping_name"),
+                        trackingNo = tn,
+                        phoneTail = "",
+                        shelf = "",
+                        status = resolvedStatus,
+                        updatedAt = now,
+                        raw = item.toString().take(3000),
+                        purchase = com.crola.pickup.model.Purchase.from(item),
+                    )
+                )
+            }
         }
         return out
     }
@@ -1553,81 +1264,87 @@ object PddStandalone {
                 ctx,
             )
             val result = resp.json?.optJSONObject("result") ?: return out
-            // 1. Waiting-pickup packages across all known list array keys
-            for (waitingArr in listOfNotNull(
-                result.optJSONArray("package_list"),
-                result.optJSONArray("waiting_list"),
-                result.optJSONArray("package_in_list"),
-                result.optJSONArray("wait_pickup_list"),
-                result.optJSONArray("in_station_list"),
-            )) {
-                for (i in 0 until waitingArr.length()) {
-                    val item = waitingArr.optJSONObject(i) ?: continue
-                    val code = ParcelFields.pickupFrom(item)
-                        .ifEmpty { ParcelFields.pickupFrom(item, listOf("verify_code", "verifyCode", "code")) }
-                    val tn = ParcelFields.trackingFrom(item)
-                    if (code.isEmpty() && tn.isEmpty()) continue
-                    val ts = ParcelTime.parseDateTime(item.optString("operate_time")).takeIf { it > 0L } ?: now
-                    val key = if (tn.isNotEmpty()) "pdd:st:$tn" else "pdd:st:$code"
-                    out.add(
-                        Parcel(
-                            key = key,
-                            app = APP,
-                            accountUid = session.uid,
-                            accountLabel = label,
-                            pickupCode = code,
-                            barcode = "",
-                            codeType = if (code.isNotEmpty()) "pickup_code" else "",
-                            stationName = item.optString("address").ifEmpty { item.optString("company_name") },
-                            stationAddress = "",
-                            carrier = item.optString("shipping_name"),
-                            trackingNo = tn,
-                            phoneTail = "",
-                            shelf = "",
-                            status = if (code.isNotEmpty()) "待取件" else "运输中",
-                            updatedAt = ts,
-                            raw = item.toString().take(3000),
-                            purchase = com.crola.pickup.model.Purchase.from(item),
-                        )
-                    )
-                }
-            }
-            // 2. Recently picked-up station packages across bound phones (only within 3-day retention & not dismissed)
-            val outArr = result.optJSONArray("package_out_list")
-            if (outArr != null) {
-                for (i in 0 until outArr.length()) {
-                    val item = outArr.optJSONObject(i) ?: continue
-                    val tn = ParcelFields.trackingFrom(item)
-                    if (tn.isEmpty()) continue
-                    val ts = ParcelTime.parseDateTime(item.optString("operate_time"))
-                    if (ts > 0L && ParcelTime.isOlderThan(ts, ParcelTime.PICKED_RETENTION_MS, now)) continue
-                    val key = "pdd:st:$tn"
-                    if (db.isDismissed(key, APP, tn)) continue
-                    out.add(
-                        Parcel(
-                            key = key,
-                            app = APP,
-                            accountUid = session.uid,
-                            accountLabel = label,
-                            pickupCode = "",
-                            barcode = "",
-                            codeType = "",
-                            stationName = item.optString("address"),
-                            stationAddress = "",
-                            carrier = item.optString("shipping_name"),
-                            trackingNo = tn,
-                            phoneTail = "",
-                            shelf = "",
-                            status = "已取件",
-                            updatedAt = if (ts > 0L) ts else now,
-                            raw = item.toString().take(3000),
-                            purchase = com.crola.pickup.model.Purchase.from(item),
-                        )
-                    )
-                }
-            }
+            return parseStation(db, result, session.uid, label, now)
         } catch (t: Throwable) {
-            Log.w("PddStandalone", "station/package fetch failed: ${t.message}")
+            Log.w("PddStandalone", "station/package fetch failed: ${t.javaClass.simpleName}")
+        }
+        return out
+    }
+
+    internal fun parseStation(db: PickupDb, result: JSONObject, uid: String, label: String, now: Long): List<Parcel> {
+        val out = ArrayList<Parcel>()
+        // 1. Waiting-pickup packages across all known list array keys
+        for (waitingArr in listOfNotNull(
+            result.optJSONArray("package_list"),
+            result.optJSONArray("waiting_list"),
+            result.optJSONArray("package_in_list"),
+            result.optJSONArray("wait_pickup_list"),
+            result.optJSONArray("in_station_list"),
+        )) {
+            for (i in 0 until waitingArr.length()) {
+                val item = waitingArr.optJSONObject(i) ?: continue
+                val code = ParcelFields.pickupFrom(item)
+                    .ifEmpty { ParcelFields.pickupFrom(item, listOf("verify_code", "verifyCode", "code")) }
+                val tn = ParcelFields.trackingFrom(item)
+                if (code.isEmpty() && tn.isEmpty()) continue
+                val ts = ParcelTime.parseDateTime(item.optString("operate_time")).takeIf { it > 0L } ?: now
+                val key = if (tn.isNotEmpty()) "pdd:st:$tn" else "pdd:st:$code"
+                out.add(
+                    Parcel(
+                        key = key,
+                        app = APP,
+                        accountUid = uid,
+                        accountLabel = label,
+                        pickupCode = code,
+                        barcode = "",
+                        codeType = if (code.isNotEmpty()) "pickup_code" else "",
+                        stationName = item.optString("address").ifEmpty { item.optString("company_name") },
+                        stationAddress = "",
+                        carrier = item.optString("shipping_name"),
+                        trackingNo = tn,
+                        phoneTail = "",
+                        shelf = "",
+                        status = if (code.isNotEmpty()) "待取件" else "运输中",
+                        updatedAt = ts,
+                        raw = item.toString().take(3000),
+                        purchase = com.crola.pickup.model.Purchase.from(item),
+                    )
+                )
+            }
+        }
+        // 2. Recently picked-up station packages across bound phones (only within 3-day retention & not dismissed)
+        val outArr = result.optJSONArray("package_out_list")
+        if (outArr != null) {
+            for (i in 0 until outArr.length()) {
+                val item = outArr.optJSONObject(i) ?: continue
+                val tn = ParcelFields.trackingFrom(item)
+                if (tn.isEmpty()) continue
+                val ts = ParcelTime.parseDateTime(item.optString("operate_time"))
+                if (ts > 0L && ParcelTime.isOlderThan(ts, ParcelTime.PICKED_RETENTION_MS, now)) continue
+                val key = "pdd:st:$tn"
+                if (db.isDismissed(key, APP, tn)) continue
+                out.add(
+                    Parcel(
+                        key = key,
+                        app = APP,
+                        accountUid = uid,
+                        accountLabel = label,
+                        pickupCode = "",
+                        barcode = "",
+                        codeType = "",
+                        stationName = item.optString("address"),
+                        stationAddress = "",
+                        carrier = item.optString("shipping_name"),
+                        trackingNo = tn,
+                        phoneTail = "",
+                        shelf = "",
+                        status = "已取件",
+                        updatedAt = if (ts > 0L) ts else now,
+                        raw = item.toString().take(3000),
+                        purchase = com.crola.pickup.model.Purchase.from(item),
+                    )
+                )
+            }
         }
         return out
     }
@@ -1641,7 +1358,7 @@ object PddStandalone {
         if (hookCred.isNotEmpty()) return hookCred
         val hookConfig = db.getConfig("pdd_access_token").trim()
         if (hookConfig.isNotEmpty()) return hookConfig
-        return creds.firstOrNull()?.token.orEmpty()
+        return creds.firstOrNull { !it.kind.startsWith("h5", ignoreCase = true) }?.token.orEmpty()
     }
 
     /** Lists all phone numbers currently bound to the user's PDD pickup box (max 8). */
@@ -1809,12 +1526,14 @@ object PddStandalone {
      */
     fun fetchAndStoreAll(ctx: Context, onlyUid: String? = null): List<AccountFetch> {
         val db = PickupDb.get(ctx)
+        val web = db.pddWebLogins().filter { onlyUid == null || it.uid == onlyUid }
         val hookTok = db.getConfig("pdd_access_token").trim()
         val creds = db.credentials(APP)
             .filter { onlyUid == null || it.uid == onlyUid }
+            .filterNot { it.kind.startsWith("h5") && web.any { login -> login.uid == it.uid } }
             .sortedBy { kindPriority(it.kind) }
             .toMutableList()
-        if (creds.isEmpty() && onlyUid == null && hookTok.isNotEmpty()) {
+        if (creds.isEmpty() && web.isEmpty() && onlyUid == null && hookTok.isNotEmpty()) {
             if (db.accounts().count { it.app == APP } > 1) return emptyList()
             val fallbackUid = "hook_default"
             creds.add(
@@ -1828,7 +1547,14 @@ object PddStandalone {
                 )
             )
         }
-        val out = ArrayList<AccountFetch>(creds.size)
+        val out = ArrayList<AccountFetch>(creds.size + web.size)
+        for (row in web) {
+            out += try {
+                PddWebSync.sync(ctx, row)
+            } catch (_: Exception) {
+                AccountFetch(row.uid, row.label, 0, 0, 0, 0, "网页同步未完成，请重试")
+            }
+        }
         for (c in creds) {
             val label = c.label.ifEmpty { c.uid.take(8) }
             if (c.token.isEmpty()) {
@@ -1872,63 +1598,6 @@ object PddStandalone {
             db.upsertAccount(APP, u, label.trim(), "", System.currentTimeMillis())
         }
         return true
-    }
-
-    /** H5 登录成功后的会话入库（kind=h5），供账号列表展示与直连拉取。 */
-    fun saveH5Session(ctx: Context, s: Session): Boolean {
-        if (s.accessToken.isBlank()) return false
-        val effUid = s.uid.trim().ifEmpty { "h5_" + sha1Short(s.accessToken) }
-        val now = System.currentTimeMillis()
-        val db = PickupDb.get(ctx)
-        db.upsertCredential(APP, effUid, s.accessToken, "h5", now)
-        db.upsertAccount(APP, effUid, "", "", now)
-        IngestHandler.notifyDataChanged(ctx)
-        return true
-    }
-
-    /**
-     * Drops the PDD H5 login state: clears the dedicated WebView profile's cookie jar and the
-     * hook-captured fallback token when it matches [token]. Deleting the credential row alone
-     * is not enough — the cookie jar keeps PDDAccessToken, so opening the login page would
-     * immediately re-capture the old session and save it back.
-     */
-    fun clearH5Session(ctx: Context, token: String = "") {
-        // ProfileStore / CookieManager must be touched on the main thread, and removeAllCookies
-        // delivers its callback on the calling thread's Looper. Resolve the PDD profile manager and
-        // clear inside one main-thread post; falling back to the shared jar here would wipe the
-        // other providers' cookies instead of PDD's.
-        val done = java.util.concurrent.CountDownLatch(1)
-        val ok = java.util.concurrent.atomic.AtomicBoolean(false)
-        val before = java.util.concurrent.atomic.AtomicInteger(0)
-        val after = java.util.concurrent.atomic.AtomicInteger(0)
-        val viaProfile = java.util.concurrent.atomic.AtomicBoolean(false)
-        val main = android.os.Handler(android.os.Looper.getMainLooper())
-        main.post {
-            val prof = WebProfiles.cookieManager(WebProfiles.PDD)
-            viaProfile.set(prof != null)
-            val cm = prof ?: CookieManager.getInstance()
-            before.set(runCatching { cm.getCookie("https://mobile.yangkeduo.com/") }.getOrNull().orEmpty().length)
-            runCatching {
-                cm.removeAllCookies { r ->
-                    ok.set(r == true)
-                    after.set(runCatching { cm.getCookie("https://mobile.yangkeduo.com/") }.getOrNull().orEmpty().length)
-                    runCatching { cm.flush() }
-                    done.countDown()
-                }
-            }.onFailure { done.countDown() }
-        }
-        val finished = runCatching { done.await(3, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
-        android.util.Log.i(
-            "PddH5Login",
-            "clearH5Session finished=$finished ok=${ok.get()} profile=${viaProfile.get()} " +
-                "before=${before.get()} after=${after.get()}",
-        )
-        if (token.isNotBlank()) {
-            val db = PickupDb.get(ctx)
-            if (db.getConfig("pdd_access_token").trim() == token.trim()) {
-                db.setConfig("pdd_access_token", "")
-            }
-        }
     }
 
     /** 手动导入 pinUserFile 的 JSON：{"access_token":"...","uid":"...","uin":"..."}。 */

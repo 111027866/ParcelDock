@@ -317,8 +317,7 @@ object IngestHandler {
             if (code.length !in 10..64) return false
             val now = System.currentTimeMillis()
             val expireMills = o.optLong("expireMills", 600_000L).coerceIn(60_000L, 3_600_000L)
-            db.setConfig("pdd_identity_code", code)
-            db.setConfig("pdd_identity_expire_at", (now + expireMills).toString())
+            db.savePddIdentity(code, now + expireMills)
             true
         } catch (_: Throwable) {
             false

@@ -16,14 +16,19 @@ import io.github.libxposed.api.XposedModuleInterface
  * META-INF/xposed/scope.list (com.xunmeng.pinduoduo, com.cainiao.wireless).
  */
 class PickupModule : XposedModule() {
+    private var processName = ""
 
     override fun onModuleLoaded(param: XposedModuleInterface.ModuleLoadedParam) {
+        processName = param.processName
+        if (processName.startsWith(Apps.PKG_PDD + ":")) return
         StoreClient.logger = { msg -> log(Log.INFO, TAG, msg) }
         StoreClient.attachModule(this)
         log(Log.INFO, TAG, "module loaded process=${param.processName} api=${getApiVersion()} fw=${getFrameworkName()}/${getFrameworkVersion()}")
     }
 
     override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
+        // Skip helper processes before resolving a class loader or hooking Instrumentation.
+        if (!Apps.acceptsProcess(param.packageName, processName)) return
         val app = Apps.ofPackage(param.packageName)
         if (app == null) {
             detach()

@@ -8,6 +8,7 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.border
@@ -55,6 +56,7 @@ import com.crola.pickup.ui.standalone.Notice
 import com.crola.pickup.ui.standalone.RowAction
 import com.crola.pickup.ui.standalone.SectionLabel
 import com.crola.pickup.ui.standalone.StandaloneCard
+import com.crola.pickup.ui.standalone.StandaloneFrame
 import com.crola.pickup.ui.standalone.StandalonePage
 import com.crola.pickup.ui.standalone.Tone
 import com.crola.pickup.ui.theme.PickupTheme
@@ -169,7 +171,7 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                 val (code, count) = withContext(Dispatchers.IO) {
                     val db = PickupDb.get(app)
                     val code = runCatching {
-                        CainiaoOutbound.fetchIdentityCode(app, preferredUid = uid, allowBrokerFallback = false)
+                        CainiaoOutbound.fetchDirect(context, preferredUid = uid, allowBrokerFallback = false)
                     }.getOrNull()
                     val count = runCatching {
                         val list = CainiaoFetcher.fetch(auth)
@@ -181,7 +183,7 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                     code to count
                 }
                 if (currentUid == uid && pendingLogin == uid) {
-                    val codeInfo = if (code?.ok == true) "出库码已同步" else code?.error ?: "出库码同步失败"
+                    val codeInfo = code?.message() ?: "出库码同步失败"
                     val parcels = if (count == null) "包裹同步失败，可稍后刷新" else "已同步 $count 条包裹"
                     resultText = "$codeInfo · $parcels"
                     resultTone = if (code?.ok == true && count != null) Tone.SUCCESS else Tone.NEUTRAL
@@ -344,11 +346,10 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                     }
                     lines.add(if (outcome.ok) "$name 已同步 $written 条包裹" else "$name 同步失败（可稍后重试）")
                 }
-                // Keep Cainiao outbound identity barcode warm directly from saved cookies.
                 val idRes = runCatching {
-                    CainiaoOutbound.fetchIdentityCode(app, preferredUid = preferredUid, allowBrokerFallback = false)
+                    CainiaoOutbound.fetchDirect(context, preferredUid = preferredUid, allowBrokerFallback = false, forceRefresh = true)
                 }.getOrNull()
-                lines.add(if (idRes?.ok == true) "菜鸟出库码已同步" else idRes?.error ?: "出库码未同步")
+                lines.add(idRes?.message() ?: "出库码未同步")
                 IngestHandler.notifyDataChanged(app)
                 if (completed > 0) com.crola.pickup.service.AutoFetch.requestStationSync(app)
                 Triple(lines, totalWritten, completed == rows.size && idRes?.ok == true)
@@ -432,6 +433,42 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
         }
     }
 
+    if (showLogin) {
+        fun leaveBrowser() {
+            if (web.canGoBack()) web.goBack()
+            else if (accounts.isNotEmpty()) showLogin = false
+            else onBack()
+        }
+        BackHandler { leaveBrowser() }
+        StandaloneFrame(
+            title = "淘宝登录",
+            subtitle = "登录后自动同步菜鸟包裹",
+            onBack = { leaveBrowser() },
+            trailing = {
+                RowAction("返回登录页", c.accent, onClick = {
+                    web.stopLoading()
+                    web.loadUrl(LOGIN_URL)
+                })
+            },
+        ) {
+            val webShape = RoundedCornerShape(Radius.plate)
+            AndroidView(
+                factory = { web },
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = Space.lg)
+                    .clip(webShape).border(1.dp, c.hairline, webShape),
+            )
+            Row(Modifier.fillMaxWidth().padding(horizontal = Space.lg, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                ActionButton("账号管理", primary = false,
+                    onClick = { showLogin = false }, modifier = Modifier.weight(1f))
+                ActionButton(if (pendingLogin != null) "正在同步…" else "我已登录，立即同步",
+                    onClick = { startFetch() }, enabled = pendingLogin == null && !refreshingAll,
+                    modifier = Modifier.weight(1.6f))
+            }
+        }
+        return
+    }
+
     StandalonePage(
         title = "内置直取 · 菜鸟",
         subtitle = if (loggedIn) "已登录：$authLabel" else "尚未登录",
@@ -452,26 +489,6 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
-            }
-        }
-
-        if (showLogin) item(key = "web") {
-            StandaloneCard(modifier = Modifier.padding(top = 12.dp), title = "淘宝登录") {
-                val webShape = RoundedCornerShape(Radius.plate)
-                AndroidView(
-                    factory = { web },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(380.dp)
-                        .clip(webShape)
-                        .border(1.dp, c.hairline, webShape),
-                )
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "登录后自动同步当前账号的出库码、包裹和取件码。切换账号后可单独刷新。",
-                    style = Type.caption,
-                    color = c.inkFaint,
-                )
             }
         }
 
@@ -514,7 +531,7 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
             ) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     ActionButton(
-                        label = "切换账号",
+                        label = if (accounts.isEmpty()) "淘宝登录" else "切换账号",
                         onClick = { switchToNewLogin() },
                         enabled = pendingLogin == null && !refreshingAll,
                         primary = false,
@@ -528,12 +545,6 @@ private fun CainiaoStandaloneScreen(app: Context, onBack: () -> Unit) {
                         modifier = Modifier.weight(1f),
                     )
                 }
-                if (showLogin && !loggedIn) ActionButton(
-                    label = if (pendingLogin != null) "同步中…" else "我已登录，同步出库码和包裹",
-                    onClick = { startFetch() },
-                    enabled = pendingLogin == null && !refreshingAll,
-                    modifier = Modifier.fillMaxWidth(),
-                )
             }
         }
 

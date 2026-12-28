@@ -151,6 +151,7 @@ internal object LiveNotificationSupport {
                 Apps.PDD -> 0xFFD9482B.toInt()
                 Apps.JD -> 0xFFD63230.toInt()
                 Apps.DOUYIN -> 0xFF0E8A9B.toInt()
+                Apps.XIANYU -> 0xFFDE9A14.toInt()
                 else -> 0xFF1D5D51.toInt()
             }
             sb.setSpan(ForegroundColorSpan(dotColor), dotStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)

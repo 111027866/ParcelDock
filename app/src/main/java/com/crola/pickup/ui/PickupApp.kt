@@ -276,6 +276,7 @@ private fun TabScaffold(
                     active = isPickup && !obscured,
                     onOpenParcel = onOpenParcel,
                     onOpenSettings = onOpenSettings,
+                    onManageAccounts = { onTab(AppTab.Mine) },
                     bottomReserve = BottomBarReserve,
                 )
             }

@@ -46,7 +46,8 @@ class CapturedStationActivity : ComponentActivity() {
                             }
                             val remaining = display.until - now
                             preview = OutboundCodeInfo(
-                                OutboundChannel.CAINIAO, display.code, "菜鸟原码",
+                                OutboundChannel.CAINIAO, display.code,
+                                if (CainiaoStationCode.isTaobao(display.code)) "淘宝内菜鸟 · XNST" else "菜鸟原码",
                                 "剩余展示 ${(remaining + 999) / 1000} 秒，以菜鸟实际有效期为准",
                             )
                             delay(minOf(1_000L, remaining))
@@ -57,7 +58,7 @@ class CapturedStationActivity : ComponentActivity() {
                 }
             }
             PickupTheme {
-                preview?.let { FullscreenBarcodeDialog(it, showShortcuts = false, onDismiss = { finish() }) }
+                preview?.let { FullscreenBarcodeDialog(it, onDismiss = { finish() }) }
             }
         }
     }

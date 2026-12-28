@@ -4,6 +4,7 @@ import com.crola.pickup.capture.StationBarcodeReader
 import com.crola.pickup.model.CainiaoStationCode as Station
 import com.crola.pickup.model.ModuleConfig
 import com.crola.pickup.standalone.cainiao.CainiaoOutbound
+import com.crola.pickup.standalone.cainiao.TaobaoStationPage
 import com.crola.pickup.ui.barcode.Code128B
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.RGBLuminanceSource
@@ -18,11 +19,57 @@ class StationCodeTest {
     private val now = 1_800_000_000_000L
     private val online = "CS10" + "0".repeat(15) + "B"
     private val app = "CS80" + "0".repeat(15) + "A"
+    private val taobao = "XNST" + "0".repeat(15)
     private val legacy = "CS20" + "0".repeat(15) + "C"
     private val current = ModuleConfig(
         cainiaoIdentityCode = online, cainiaoIdentityExpireAt = now + 120_000,
         cainiaoIdentityUid = "test", cainiaoIdentitySource = "h5_guoguo",
     )
+
+    @Test fun onlyDirectIdentityPageCodesCanUsePageSource() {
+        val page = TaobaoStationPage.PAGE
+        assertTrue(TaobaoStationPage.allowed("$page?source=example"))
+        assertFalse(TaobaoStationPage.allowed(page.replace("https:", "http:")))
+        assertFalse(TaobaoStationPage.allowed(page.replace(".com/", ".com.example.org/")))
+        assertFalse(TaobaoStationPage.allowed("$page/extra"))
+        for (value in listOf(taobao, app)) {
+            assertTrue(Station.isPreferred(value))
+            assertTrue(Station.accepts(value, Station.SOURCE_TAOBAO_PAGE))
+            val read = TaobaoStationPage.parse("""{"state":"ready","code":"$value","ttl":21}""")
+            assertEquals(value, read.code)
+            assertEquals(21, read.seconds)
+        }
+        for (value in listOf(online, legacy, "XNST", app + "A")) {
+            assertFalse(Station.isPreferred(value))
+            assertFalse(Station.accepts(value, Station.SOURCE_TAOBAO_PAGE))
+            assertEquals("", TaobaoStationPage.parse("""{"state":"ready","code":"$value"}""").code)
+        }
+        assertEquals("", TaobaoStationPage.parse("""{"state":"ready","code":"$taobao","ttl":0}""").code)
+        assertEquals("", TaobaoStationPage.parse("""{"state":"login","code":"$taobao"}""").code)
+        val live = current.copy(cainiaoIdentitySource = Station.SOURCE_TAOBAO_LIVE, cainiaoIdentityCode = taobao)
+        assertNull(Station.select(live, "test", now))
+        val bounded = live.copy(cainiaoIdentityExpireAt = now + Station.LIVE_DISPLAY_MS)
+        assertEquals(taobao, Station.select(bounded, "test", now)?.code)
+        assertNull(Station.select(bounded, "test", now + Station.LIVE_DISPLAY_MS))
+    }
+
+    @Test fun taobaoKeepsItsOwnPayloadAndExpiry() {
+        val model = JSONObject().put("identityCode", taobao).put("expireTime", 45)
+        val result = CainiaoOutbound.parseModel(model, "h5_guoguo", now)
+        assertTrue(result.ok)
+        assertEquals(taobao, result.code)
+        assertEquals(now + 45_000, result.expireAtMs)
+        assertTrue(Station.acceptsManual(taobao))
+        assertFalse(Station.accepts(taobao, Station.SOURCE_LOCAL_TOTP))
+        assertFalse(Station.accepts(taobao, "screen_ocr"))
+        assertFalse(Station.acceptsManual(taobao.dropLast(1)))
+        assertFalse(Station.acceptsManual(taobao.dropLast(1) + "A"))
+        assertEquals("", com.crola.pickup.core.ParcelFields.tracking(taobao))
+        val config = current.copy(cainiaoIdentityCode = taobao, cainiaoIdentityExpireAt = result.expireAtMs)
+        assertEquals(taobao, Station.select(config, "test", now)?.code)
+        assertNull(Station.select(config, "another", now))
+        assertNull(Station.select(config, "test", result.expireAtMs))
+    }
 
     @Test fun acceptsCurrentGuoguoCodeWithoutChangingPayload() {
         val model = JSONObject().put("identityCode", online).put("expireTime", 120)
@@ -108,7 +155,7 @@ class StationCodeTest {
     }
 
     @Test fun code128RoundTripsAndCaptureOnlyImportsTheStationBarcode() {
-        for (raw in listOf(app, online, legacy, "dd" + "0".repeat(27))) {
+        for (raw in listOf(app, taobao, online, legacy, "dd" + "0".repeat(27))) {
             val modules = Code128B.modules(raw)
             for (scale in listOf(2, 3, 4)) {
                 val width = (modules.size + 24) * scale
@@ -117,7 +164,7 @@ class StationCodeTest {
                 }
                 val image = BinaryBitmap(HybridBinarizer(RGBLuminanceSource(width, 86, pixels)))
                 assertEquals(raw, Code128Reader().decode(image).text)
-                assertEquals(if (raw == app) app else null, StationBarcodeReader.read(width, 86, pixels))
+                assertEquals(if (raw == app || raw == taobao) raw else null, StationBarcodeReader.read(width, 86, pixels))
             }
         }
         assertNull(StationBarcodeReader.read(300, 100, IntArray(30_000) { -1 }))

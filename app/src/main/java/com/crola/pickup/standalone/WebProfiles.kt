@@ -18,6 +18,21 @@ object WebProfiles {
     const val JD = "parceldock_jd"
     const val PDD = "parceldock_pdd"
     const val DOUYIN = "parceldock_douyin"
+    const val XIANYU = "parceldock_xianyu"
+
+    /** Clear the isolated browser only. Never touch another provider's shared cookie jar. */
+    internal fun clearXianyu() {
+        if (!supported()) return
+        runCatching {
+            val store = ProfileStore.getInstance()
+            if (XIANYU in store.allProfileNames) {
+                val profile = store.getOrCreateProfile(XIANYU)
+                profile.webStorage.deleteAllData()
+                val cm = profile.cookieManager
+                cm.removeAllCookies { cm.flush() }
+            }
+        }
+    }
 
     /** Binds [web] to the named profile and returns its CookieManager, or null when unsupported. */
     fun bind(web: WebView, name: String): CookieManager? {

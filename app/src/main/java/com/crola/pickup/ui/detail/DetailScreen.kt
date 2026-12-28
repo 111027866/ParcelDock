@@ -127,7 +127,7 @@ fun DetailScreen(
         }
     }
     val hasCode = parcel.pickupCode.isNotEmpty()
-    val hasHostApp = parcel.app == Apps.PDD || parcel.app == Apps.CAINIAO
+    val hasHostApp = parcel.app in setOf(Apps.PDD, Apps.CAINIAO, Apps.XIANYU)
     val topInset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val bottomInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
@@ -153,7 +153,7 @@ fun DetailScreen(
                         openHost(context, parcel)
                     }
                 } else null,
-                onDelete = if (onDelete != null && (parcel.app == Apps.SCREEN || item.isPickedUp)) {
+                onDelete = if (onDelete != null && (parcel.app == Apps.SCREEN || parcel.app == Apps.XIANYU || item.isPickedUp)) {
                     { confirmDelete = true }
                 } else null,
             )
@@ -517,6 +517,7 @@ private fun openHost(context: Context, parcel: Parcel) {
     val pkg = when (parcel.app) {
         Apps.PDD -> Apps.PKG_PDD
         Apps.CAINIAO -> Apps.PKG_CAINIAO
+        Apps.XIANYU -> Apps.PKG_XIANYU
         else -> {
             toast(context, "未知来源，无法打开")
             return

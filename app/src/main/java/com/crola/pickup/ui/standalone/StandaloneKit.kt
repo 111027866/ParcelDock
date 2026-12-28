@@ -63,6 +63,24 @@ fun StandalonePage(
     trailing: (@Composable () -> Unit)? = null,
     content: LazyListScope.() -> Unit,
 ) {
+    StandaloneFrame(title, subtitle, onBack, trailing) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize().weight(1f),
+            contentPadding = PaddingValues(bottom = Space.xxl + 8.dp),
+            content = content,
+        )
+    }
+}
+
+/** A login browser needs a bounded viewport without a scrolling Compose parent. */
+@Composable
+internal fun StandaloneFrame(
+    title: String,
+    subtitle: String?,
+    onBack: () -> Unit,
+    trailing: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit,
+) {
     val c = Tokens.colors
     Column(
         modifier = Modifier
@@ -96,11 +114,7 @@ fun StandalonePage(
                 trailing()
             }
         }
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().weight(1f),
-            contentPadding = PaddingValues(bottom = Space.xxl + 8.dp),
-            content = content,
-        )
+        content()
     }
 }
 

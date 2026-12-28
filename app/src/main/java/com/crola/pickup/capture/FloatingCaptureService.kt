@@ -336,7 +336,10 @@ class FloatingCaptureService : Service() {
                     // An explicit station request reads only the bars, even if the page title
                     // cannot be recognised. No parcel text from that frame is imported.
                     val recognized = if (stationOnly) emptyList() else recognizer.recognize(bitmap)
-                    val code = if (stationOnly || recognized.any { it.text.contains("出库码") || it.text.contains("身份码") }) {
+                    val code = if (stationOnly || recognized.any {
+                        it.text.contains("出库码") || it.text.contains("身份码") ||
+                            it.text.contains("XNST") || it.text.contains("CS80")
+                    }) {
                         val width = bitmap.width
                         val pixels = IntArray(width * bmpHeight)
                         bitmap.getPixels(pixels, 0, width, 0, 0, width, bmpHeight)
@@ -364,7 +367,7 @@ class FloatingCaptureService : Service() {
                         IngestHandler.notifyDataChanged(applicationContext)
                     }
                     val message = when {
-                        display != null -> "已识别菜鸟原码"
+                        display != null -> if (CainiaoStationCode.isTaobao(display.code)) "已识别淘宝 XNST 原码" else "已识别菜鸟原码"
                         stationCode != null -> "原码已过期，请在菜鸟刷新"
                         else -> "未读到原码，请完整显示菜鸟条码后重试"
                     }
@@ -381,8 +384,7 @@ class FloatingCaptureService : Service() {
                 }
                 var updatedOutboundLabel = ""
                 if (parsed.pddOutboundCode.isNotEmpty()) {
-                    db.setConfig("pdd_identity_code", parsed.pddOutboundCode)
-                    db.setConfig("pdd_identity_expire_at", (System.currentTimeMillis() + 5L * 60L * 1000L).toString())
+                    db.savePddIdentity(parsed.pddOutboundCode, System.currentTimeMillis() + 5L * 60L * 1000L)
                     updatedOutboundLabel = "拼多多出库码"
                 }
 
