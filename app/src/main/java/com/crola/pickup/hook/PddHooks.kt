@@ -12,16 +12,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Hook installer for 拼多多 (com.xunmeng.pinduoduo, v8.28.0).
+ * Hook installer for 拼多多 (com.xunmeng.pinduoduo, v8.28.0 / v8.34.0+).
  *
  * Hook points (see recon/pdd.md):
  *  - CommonCallback.parseResponseString / parseResponseStringWrapper (all HttpCall JSON bodies)
- *  - com.google.gson.Gson.fromJson(String, Type) fallback (catch-all for overridden callbacks)
- *  - NewShipping$CabinetSendInfo / CabinetInfo$Result no-arg ctors (typed pickup-code models)
  *  - qx1.o.i2(JSONArray) order-page pickup-code Lego card
- *  - q1.e.X() / q1.e.j(...) current pdduid (account attribution + switch detection)
+ *  - q1.e.j(...) / q1.e.k(...) login event. The hot UID getter is never intercepted.
  *
- * Obfuscated names (q1.e, qx1.o) are pinned to v8.28.0; every hook is installed
+ * Obfuscated names (q1.e, qx1.o) vary across PDD releases; every hook is installed
  * independently and a missing class only logs a warning.
  */
 object PddHooks {
@@ -29,11 +27,9 @@ object PddHooks {
     private const val APP = "pdd"
 
     private const val CB_CLASS = "com.xunmeng.pinduoduo.basekit.http.callback.CommonCallback"
-    private const val NEW_SHIPPING = "com.xunmeng.pinduoduo.express.entry.NewShipping"
-    private const val SEND_INFO = "com.xunmeng.pinduoduo.express.entry.NewShipping\$CabinetSendInfo"
-    private const val CABINET_RESULT = "com.xunmeng.pinduoduo.express.entry.CabinetInfo\$Result"
     private const val CARD_HOLDER = "qx1.o"
     private const val PDD_USER = "q1.e"
+    private const val PDD_USER_ADAPTER = "com.xunmeng.pinduoduo.adapter_sdk.utils.PDDUser"
 
     @Volatile private var userXMethod: java.lang.reflect.Method? = null
     @Volatile private var userDMethod: java.lang.reflect.Method? = null
@@ -50,17 +46,6 @@ object PddHooks {
         Thread(r, "pickup-pdd").apply { isDaemon = true }
     }
 
-    /** Only the main PDD process carries real app headers; helper processes like :titan emit okhttp/titan headers. */
-    private fun isMainProcess(): Boolean {
-        val proc = try {
-            val at = Class.forName("android.app.ActivityThread")
-            at.getMethod("currentProcessName").invoke(null) as? String
-        } catch (_: Throwable) {
-            ""
-        }.orEmpty().trim()
-        return proc.isEmpty() || proc == "com.xunmeng.pinduoduo"
-    }
-
     private fun isUsableAppUa(ua: String): Boolean {
         val t = ua.trim()
         if (t.isEmpty() || t.equals("android/okhttp", ignoreCase = true)) return false
@@ -69,269 +54,12 @@ object PddHooks {
 
     fun install(module: XposedModule, cl: ClassLoader) {
         val done = ArrayList<String>()
-        done += hookDeviceProfile(module, cl)
         done += hookCallbacks(module, cl)
-        done += hookGson(module, cl)
-        done += hookJsonObject(module, cl)
+        // No process-wide Gson or JSONObject hooks: product/SKU rendering also uses those parsers.
         done += hookCard(module, cl)
         done += hookAccount(module, cl)
-        done += hookDebugHeaders(module, cl)
-        done += hookDeviceEnv(module, cl)
-        done += hookRealHeaders(module, cl)
-        ensureBroker(module, cl)
+        StoreClient.addAppReadyListener { ensureBroker(module, cl) }
         module.log(Log.INFO, TAG, "PddHooks installed: $done")
-    }
-
-    /**
-     * 平板设备画像伪装（SpoofMyDevice 风格）——只换「设备类别」，不换「设备身份」。
-     *
-     * 为什么改 Build 静态字段、而不是 hook SystemProperties：
-     *   PDD 读机型走的是 Java 层 `sget-object Landroid/os/Build;.MODEL`（classes6.dex 实测：
-     *   com.xunmeng.pinduoduo.user_agent.c.c() 拼 WebView UA =
-     *   "Mozilla/5.0 (Linux; Android " + Build.VERSION.RELEASE + "; " + Build.MODEL +
-     *   " Build/" + Build.ID + "; wv)"；PDDUserAgentConfig 拿 RELEASE/MODEL/ID/DISPLAY/FINGERPRINT
-     *   去匹配 Network.special_webview_ua_list 等机型名单；kv2.d0 取屏幕尺寸），
-     *   不是 SystemProperties.get（那是 native 方法，Xposed 挂不上，且改它还会波及 native 侧读取）。
-     *   Build 的字段是 static final，字段读取本身无法 hook，只能反射直接改值。
-     *
-     * 调用方分支验证：受影响的两处调用方都只是字符串拼接 / TextUtils.equals 比较，写进去的都是
-     *   非空 String，不改变返回类型与 null 语义，不会引入 NPE 或分支变化。
-     *
-     * 屏幕尺寸只填调用方传进来的 out 参数（Display.getRealSize / getRealMetrics），
-     *   不动 Resources.getDisplayMetrics() 的实时 metrics，也不 hook Display.getMetrics ——
-     *   后两者参与 PDD 的界面排版，改了会把 1080px 真机按 2560px 排版。
-     *
-     * 未做（风险大于收益，详见 DeviceProfile 注释）：
-     *   - ANDROID_ID / TelephonyManager：PDD 的 device_id 由 gc2.c.D() 派生，改了等于换设备 → 54011；
-     *   - Build.VERSION.RELEASE / SDK_INT：SDK_INT 会被内联，硬改 RELEASE 只会造出矛盾组合；
-     *   - Configuration.smallestScreenWidthDp：参与布局分档，改了会切到平板布局。
-     */
-    private fun hookDeviceProfile(module: XposedModule, cl: ClassLoader): List<String> {
-        val out = ArrayList<String>()
-        if (!DeviceProfile.SPOOF_ENABLED) {
-            module.log(Log.INFO, TAG, "device profile spoof disabled")
-            return out
-        }
-        // 1) Build 静态字段：必须在 PDD 业务类读它们之前完成（onPackageLoaded 早于 Application.onCreate）
-        try {
-            val fields = DeviceProfile.applyBuildFields()
-            if (fields.isNotEmpty()) {
-                out.add("Build(${fields.joinToString("/")})")
-                module.log(Log.INFO, TAG, "device profile build fields: ${fields.joinToString(",")} err=${DeviceProfile.lastError} why=${DeviceProfile.lastWriteError}")
-            } else {
-                module.log(Log.WARN, TAG, "device profile: Build fields not rewritten")
-            }
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "device profile build spoof skipped: $t")
-        }
-        // 2) 屏幕尺寸：out 参数回填
-        try {
-            val m = android.view.Display::class.java.getDeclaredMethod(
-                "getRealSize", android.graphics.Point::class.java,
-            )
-            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val r = chain.proceed()
-                try {
-                    val p = chain.getArg(0) as? android.graphics.Point
-                    val d = chain.getThisObject() as? android.view.Display
-                    if (p != null) DeviceProfile.fillSize(p, d?.rotation ?: 0)
-                } catch (_: Throwable) {
-                }
-                r
-            }
-            out.add("Display.getRealSize")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "Display.getRealSize hook skipped: $t")
-        }
-        try {
-            val m = android.view.Display::class.java.getDeclaredMethod(
-                "getRealMetrics", android.util.DisplayMetrics::class.java,
-            )
-            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val r = chain.proceed()
-                try {
-                    val dm = chain.getArg(0) as? android.util.DisplayMetrics
-                    val d = chain.getThisObject() as? android.view.Display
-                    if (dm != null) DeviceProfile.fillMetrics(dm, d?.rotation ?: 0)
-                } catch (_: Throwable) {
-                }
-                r
-            }
-            out.add("Display.getRealMetrics")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "Display.getRealMetrics hook skipped: $t")
-        }
-        return out
-    }
-
-    /**
-     * Captures PDD's own standard request headers (ETag + lat) via tv1.d.e(true) and stores
-     * them in the module config. The standalone signer needs the real ETag/lat, otherwise
-     * login risk control rejects requests with 54011.
-     */
-    private fun hookDebugHeaders(module: XposedModule, cl: ClassLoader): List<String> {
-        val out = ArrayList<String>()
-        try {
-            val cls = Class.forName("tv1.d", false, cl)
-            val m = cls.getDeclaredMethod("e", Boolean::class.javaPrimitiveType)
-            val last = java.util.concurrent.atomic.AtomicReference("")
-            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val r = chain.proceed()
-                if (r is Map<*, *> && isMainProcess()) {
-                    val etag = r["ETag"]?.toString().orEmpty()
-                    val lat = r["lat"]?.toString().orEmpty()
-                    if (etag.isNotEmpty() || lat.isNotEmpty()) {
-                        val sig = "$etag|$lat"
-                        if (last.getAndSet(sig) != sig) {
-                            StoreClient.ingest(
-                                com.crola.pickup.model.IngestPayload(app = APP, uid = "", etag = etag, lat = lat)
-                            )
-                        }
-                        ensureDeviceId(module, cl)
-                        ensureBroker(module, cl)
-                    }
-                }
-                r
-            }
-            out.add("tv1.d.e(device)")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "tv1.d.e hook skipped: $t")
-        }
-        return out
-    }
-
-    /**
-     * Captures the full final header set PDD's own requests carry (User-Agent,
-     * x-pdd-info, x-app-ui, anti-token, x-p-t/x-p1, Cookie ...) by hooking the
-     * header-filling interceptor and reading the built Request. The standalone
-     * signer reuses UA / x-pdd-info / x-app-ui verbatim.
-     */
-    private fun hookRealHeaders(module: XposedModule, cl: ClassLoader): List<String> {
-        val out = ArrayList<String>()
-        try {
-            val interceptor = Class.forName("com.aimi.android.common.http.unity.internal.interceptor.e", false, cl)
-            val arg0 = Class.forName("ov1.f", false, cl)
-            val arg2 = Class.forName("okhttp3.d0\$a", false, cl)
-            val m = interceptor.getDeclaredMethod("l", arg0, String::class.java, arg2)
-            val last = java.util.concurrent.atomic.AtomicReference("")
-            val known = java.util.concurrent.ConcurrentHashMap<String, String>()
-            val dumped = java.util.concurrent.atomic.AtomicBoolean(false)
-            val headersJsonRef = java.util.concurrent.atomic.AtomicReference("")
-            val accessTokenRef = java.util.concurrent.atomic.AtomicReference("")
-            val loginLogged = java.util.concurrent.atomic.AtomicBoolean(false)
-            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val r = chain.proceed()
-                try {
-                    val builder = chain.getArg(2)
-                    val req = builder?.javaClass?.getMethod("b")?.invoke(builder)
-                    val headers = req?.javaClass?.getMethod("e")?.invoke(req)
-                    val text = headers?.toString().orEmpty()
-                    if (text.isNotEmpty()) {
-                        if (dumped.compareAndSet(false, true)) {
-                            module.log(Log.INFO, TAG, "real headers dump: " + text.replace("\n", " | ").take(900))
-                        }
-                        for (line in text.split('\n')) {
-                            val i = line.indexOf(':')
-                            if (i <= 0) continue
-                            val name = line.substring(0, i).trim()
-                            val value = line.substring(i + 1).trim()
-                            if (name in REAL_HEADERS && value.isNotEmpty()) known[name] = value
-                        }
-                        // One-shot dump of the app's own login/code-request headers for comparison
-                        // with the standalone signer (54011 vs 54001 finding).
-                        try {
-                            val reqText = req?.toString().orEmpty()
-                            if (reqText.contains("login", true) || reqText.contains("code/request", true) ||
-                                reqText.contains("mobile/code", true) || reqText.contains("sigerus", true)
-                            ) {
-                                if (loginLogged.compareAndSet(false, true)) {
-                                    module.log(Log.INFO, TAG, "login request: " + reqText.take(300))
-                                    module.log(Log.INFO, TAG, "login headers: " + text.replace("\n", " | ").take(1600))
-                                }
-                            }
-                        } catch (_: Throwable) {
-                        }
-                        val mainProc = isMainProcess()
-                        val rawUa = known["User-Agent"].orEmpty()
-                        val ua = if (isUsableAppUa(rawUa)) rawUa else ""
-                        val info = known["x-pdd-info"].orEmpty()
-                        val ui = known["x-app-ui"].orEmpty()
-                        if (mainProc && (ua.isNotEmpty() || info.isNotEmpty() || ui.isNotEmpty())) {
-                            val sig = "$ua|$info|$ui"
-                            if (last.getAndSet(sig) != sig) {
-                                StoreClient.ingest(
-                                    com.crola.pickup.model.IngestPayload(
-                                        app = APP, uid = "", ua = ua, xPddInfo = info, xAppUi = ui,
-                                    )
-                                )
-                                module.log(Log.INFO, TAG, "headers captured ua=${ua.take(80)} info=${info.take(80)} ui=$ui")
-                            }
-                        }
-                        // Static header blob for the standalone signer (main process only; never :titan).
-                        if (mainProc) {
-                            val stat = org.json.JSONObject()
-                            for (k in STATIC_HEADERS) {
-                                val v = known[k] ?: continue
-                                if (k.equals("User-Agent", true) && !isUsableAppUa(v)) continue
-                                if (v.isNotEmpty()) stat.put(k, v)
-                            }
-                            if (stat.length() >= 3) {
-                                val js = stat.toString()
-                                if (headersJsonRef.getAndSet(js) != js) {
-                                    StoreClient.ingest(
-                                        com.crola.pickup.model.IngestPayload(app = APP, uid = "", headersJson = js)
-                                    )
-                                }
-                            }
-                        }
-                        val at = known["AccessToken"].orEmpty()
-                        if (at.isNotEmpty() && accessTokenRef.getAndSet(at) != at) {
-                            cachedToken = at
-                            StoreClient.ingest(
-                                com.crola.pickup.model.IngestPayload(app = APP, uid = "", accessToken = at)
-                            )
-                            module.log(Log.INFO, TAG, "AccessToken captured len=${at.length}")
-                            // Bind AccessToken to the active account UID asynchronously on pddWorker
-                            // so OkHttp interceptor threads never recurse into q1.e.X() or touch disk.
-                            scheduleSessionSync(module, cachedUid, explicitToken = at)
-                        }
-                    }
-                } catch (t: Throwable) {
-                    module.log(Log.WARN, TAG, "header read failed: $t")
-                }
-                r
-            }
-            out.add("interceptor.e.l(headers)")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "real headers hook skipped: $t")
-        }
-        // User-Agent is not present in the okhttp builder at the point above; capture it
-        // whenever any code calls Request.Builder.header("User-Agent", value).
-        try {
-            val builderCls = Class.forName("okhttp3.d0\$a", false, cl)
-            val setHeader = builderCls.getDeclaredMethod("f", String::class.java, String::class.java)
-            val uaRef = java.util.concurrent.atomic.AtomicReference("")
-            module.hook(setHeader).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val r = chain.proceed()
-                try {
-                    if (isMainProcess() && chain.getArg(0) == "User-Agent") {
-                        val v = chain.getArg(1)?.toString().orEmpty()
-                        if (isUsableAppUa(v) && uaRef.getAndSet(v) != v) {
-                            StoreClient.ingest(
-                                com.crola.pickup.model.IngestPayload(app = APP, uid = "", ua = v)
-                            )
-                            module.log(Log.INFO, TAG, "User-Agent captured: ${v.take(120)}")
-                        }
-                    }
-                } catch (_: Throwable) {
-                }
-                r
-            }
-            out.add("d0.a.f(User-Agent)")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "UA builder hook skipped: $t")
-        }
-        return out
     }
 
     private const val BROKER_ACTION = "io.github.ldxm666.parceldock.action.PDD_LOGIN_REQ"
@@ -349,7 +77,6 @@ object PddHooks {
      */
     private fun ensureBroker(module: XposedModule, cl: ClassLoader) {
         appCl = cl
-        if (!isMainProcess()) return
         if (!brokerStarted.compareAndSet(false, true)) return
         try {
             val ctx = StoreClient.context() ?: throw IllegalStateException("no context")
@@ -645,290 +372,8 @@ object PddHooks {
         return "http=${r.code} antiLen=${anti.length} sdr=${sdr?.get("code")} body=${r.text.take(400)}"
     }
 
-    /**
-     * Captures the JSON body the app posts for login/code requests (HttpCall.Builder.params).
-     * Needed to compare with the standalone body (the app also sends touchevent and maybe
-     * request_times / ticket fields we did not reproduce).
-     */
-    private fun hookHttpParams(module: XposedModule, cl: ClassLoader): List<String> {
-        val out = ArrayList<String>()
-        try {
-            val cls = Class.forName("com.aimi.android.common.http.HttpCall\$Builder", false, cl)
-            val m = cls.getDeclaredMethod("params", String::class.java)
-            val seen = java.util.concurrent.atomic.AtomicInteger(0)
-            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val r = chain.proceed()
-                try {
-                    val self = chain.getThisObject()
-                    val url = self?.javaClass?.getField("url")?.get(self)?.toString().orEmpty()
-                    if (url.contains("sigerus") || url.contains("login")) {
-                        val body = chain.getArg(0)?.toString().orEmpty()
-                        if (seen.incrementAndGet() <= 6) {
-                            module.log(Log.INFO, TAG, "http params url=${url.take(120)} len=${body.length} body=${body.take(900)}")
-                        }
-                    }
-                } catch (_: Throwable) {
-                }
-                r
-            }
-            out.add("HttpCall.Builder.params")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "http params hook skipped: $t")
-        }
-        return out
-    }
-
-    /**
-     * Dumps the exact sdr input map the app passes for login/code requests
-     * (f / ul / st / et / ac / ck) so the standalone signer can be matched field-by-field.
-     */
-    private fun hookSignInputs(module: XposedModule, cl: ClassLoader): List<String> {
-        val out = ArrayList<String>()
-        try {
-            val cls = Class.forName("com.xunmeng.pinduoduo.secure.SecureNative", false, cl)
-            val m = cls.getDeclaredMethod("sdr", android.content.Context::class.java, java.util.Map::class.java)
-            val n = java.util.concurrent.atomic.AtomicInteger(0)
-            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                try {
-                    val map = chain.getArg(1) as? Map<*, *>
-                    val ul = map?.get("ul")?.toString().orEmpty()
-                    val interesting = ul.contains("sigerus") || ul.contains("login")
-                    if (n.incrementAndGet() <= 30 && interesting) {
-                        val parts = ArrayList<String>()
-                        for ((k, v) in map ?: emptyMap<String, Any?>()) {
-                            val vs = when (v) {
-                                null -> "null"
-                                is ByteArray -> "bytes(${v.size})"
-                                else -> v.toString().take(60)
-                            }
-                            parts.add("$k=$vs")
-                        }
-                        module.log(Log.INFO, TAG, "sdr input: " + parts.joinToString(" | ").take(700))
-                        val bd = map?.get("bd") as? ByteArray
-                        if (bd != null && bd.isNotEmpty()) {
-                            module.log(Log.INFO, TAG, "sdr bd text: " + String(bd, Charsets.UTF_8).take(4000))
-                        }
-                    }
-                } catch (_: Throwable) {
-                }
-                val ret = chain.proceed()
-                try {
-                    val outMap = ret as? Map<*, *>
-                    if (outMap != null) {
-                        val ul = outMap.entries.firstOrNull { it.key?.toString() == "x-p1" }
-                        // Result map is small; log keys and short values (never the full x-p1).
-                        val parts = outMap.entries.take(12).map {
-                            "${it.key}=${it.value?.toString()?.take(40) ?: "null"}"
-                        }
-                        if (ul != null || outMap.isNotEmpty()) {
-                            module.log(Log.INFO, TAG, "sdr output: " + parts.joinToString(" | ").take(400))
-                        }
-                    }
-                } catch (_: Throwable) {
-                }
-                ret
-            }
-            out.add("SecureNative.sdr(inputs)")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "sdr input hook skipped: $t")
-        }
-        return out
-    }
-
-    /**
-     * Dumps the header map argument of mb2.h.O (the signing entry) before and after the
-     * call, for login requests. Reveals the names of headers added before signing
-     * (anti-token / x-p? / ...) so the standalone header set can be compared to the app.
-     */
-    private fun hookSignMap(module: XposedModule, cl: ClassLoader): List<String> {
-        val out = ArrayList<String>()
-        try {
-            val cls = Class.forName("mb2.h", false, cl)
-            val m = cls.getDeclaredMethod(
-                "O", String::class.java, ByteArray::class.java, java.util.Map::class.java,
-            )
-            val n = java.util.concurrent.atomic.AtomicInteger(0)
-            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val url = chain.getArg(0) as? String ?: ""
-                val map = chain.getArg(2) as? Map<*, *>
-                val interesting = url.contains("sigerus") || url.contains("login")
-                val before = if (interesting && n.incrementAndGet() <= 3) summarize(map) else null
-                val captured = if (before != null) captureSignHeaders(map) else null
-                val r = chain.proceed()
-                try {
-                    if (before != null) {
-                        module.log(Log.INFO, TAG, "sign map before: $before")
-                        module.log(Log.INFO, TAG, "sign map after: " + summarize(map))
-                    }
-                } catch (_: Throwable) {
-                }
-                if (captured != null && interesting) {
-                    val (ua, headers) = captured
-                    StoreClient.ingest(
-                        com.crola.pickup.model.IngestPayload(
-                            app = APP, uid = "", ua = ua, headersJson = headers,
-                        )
-                    )
-                    module.log(
-                        Log.INFO, TAG,
-                        "sign headers ingested uaLen=${ua.length} headersLen=${headers.length}",
-                    )
-                }
-                r
-            }
-            out.add("mb2.h.O(map)")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "sign map hook skipped: $t")
-        }
-        return out
-    }
-
-    /** Real UA + the app's signing-time header set (minus per-request signature headers). */
-    private fun captureSignHeaders(map: Map<*, *>?): Pair<String, String>? {
-        if (map == null) return null
-        val ua = map.entries.firstOrNull {
-            it.key?.toString()?.equals("user-agent", true) == true
-        }?.value?.toString().orEmpty()
-        val json = JSONObject()
-        for ((k, v) in map) {
-            val name = k?.toString() ?: continue
-            val low = name.lowercase()
-            if (low == "anti-token" || low == "x-p-t" || low == "x-p1" || low == "x-p-t ") continue
-            if (v is String && v.isNotEmpty() && name.length < 40) json.put(name, v)
-        }
-        val headers = if (json.length() >= 3) json.toString() else ""
-        if (ua.isEmpty() && headers.isEmpty()) return null
-        return ua to headers
-    }
-
-    private fun summarize(map: Map<*, *>?): String {
-        if (map == null) return "null"
-        return map.entries.joinToString(" | ") { e ->
-            val v = e.value
-            val vs = when (v) {
-                null -> "null"
-                is String -> if (v.length > 80) "str(${v.length})=${v.take(120)}" else v
-                else -> v.javaClass.simpleName
-            }
-            "${e.key}=$vs"
-        }.take(2600)
-    }
-
-    private val STATIC_HEADERS = listOf(
-        "User-Agent", "x-pdd-info", "x-app-ui", "X-PDD-QUERIES", "accept-language",
-        "x-client-language", "x-client-region", "p-appname", "p-mediainfo",
-    )
-
-    private val REAL_HEADERS = setOf(
-        "User-Agent", "x-pdd-info", "x-app-ui", "anti-token", "x-p-t", "x-p1", "Cookie",
-        "lat", "ETag", "AccessToken", "Accept-Language", "x-app-lang", "p-proc",
-        "X-PDD-QUERIES", "accept-language", "x-client-language", "x-client-region",
-        "p-appname", "p-mediainfo", "x-yak-llt", "p-proc-time",
-    )
-
-    /**
-     * Captures the login-environment values the real PDD app sends, for the standalone
-     * SMS login (which otherwise gets 54011 from risk control):
-     *  - device_id = MD5Utils.digest(gc2.c.D(ctx, "com.xunmeng.pinduoduo.login.mvp.LoginPresenter"))
-     *  - Cookie header from PDD's cookie jar (api_uid / acid / JSESSIONID ...)
-     *  - ETag / lat from tv1.d.e(true) (done in hookDebugHeaders)
-     */
-    private fun hookDeviceEnv(module: XposedModule, cl: ClassLoader): List<String> {
-        val out = ArrayList<String>()
-        try {
-            val httpUrlCls = Class.forName("okhttp3.HttpUrl", false, cl)
-            val storeCls = Class.forName("hn0.a", false, cl)
-            val m = storeCls.getDeclaredMethod("m", httpUrlCls)
-            val last = java.util.concurrent.atomic.AtomicReference("")
-            module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                val r = chain.proceed()
-                if (r is List<*>) {
-                    val url = chain.getArg(0)?.toString().orEmpty()
-                    if (url.contains("pinduoduo.com") || url.contains("yangkeduo.com")) {
-                        // The jar returns a per-domain subset; merge names so a later
-                        // partial list (e.g. api_uid only) never drops acid/JSESSIONID.
-                        mergeCookies(r)
-                        val cookie = buildCookieHeader()
-                        if (cookie.isNotEmpty() && last.getAndSet(cookie) != cookie) {
-                            StoreClient.ingest(
-                                com.crola.pickup.model.IngestPayload(app = APP, uid = "", cookie = cookie)
-                            )
-                            module.log(Log.INFO, TAG, "cookie captured names=${cookie.split("; ").map { it.substringBefore("=") }}")
-                        }
-                    }
-                }
-                r
-            }
-            out.add("cookie.store")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "cookie store hook skipped: $t")
-        }
-        return out
-    }
-
-    private val deviceIdAttempts = java.util.concurrent.atomic.AtomicInteger(0)
-
-    /** Runs after app init (first request); retries a few times while PDD is still booting. */
-    private fun ensureDeviceId(module: XposedModule, cl: ClassLoader) {
-        if (deviceIdAttempts.get() >= 5) return
-        val id = captureDeviceId(module, cl)
-        if (id != null) {
-            if (deviceIdAttempts.getAndSet(5) < 5) {
-                StoreClient.ingest(
-                    com.crola.pickup.model.IngestPayload(app = APP, uid = "", deviceId = id)
-                )
-                module.log(Log.INFO, TAG, "device_id captured len=${id.length}")
-            }
-        } else {
-            deviceIdAttempts.incrementAndGet()
-        }
-    }
-
-    /** Computes the real PDD device_id inside the PDD process (returns null when unavailable). */
-    private fun captureDeviceId(module: XposedModule, cl: ClassLoader): String? {
-        return try {
-            val ctx = StoreClient.context() ?: return null
-            val gc = Class.forName("gc2.c", false, cl)
-            val d = gc.getDeclaredMethod("D", android.content.Context::class.java, String::class.java)
-            val raw = d.invoke(null, ctx, "com.xunmeng.pinduoduo.login.mvp.LoginPresenter") as? String
-            if (raw.isNullOrEmpty()) return null
-            val md5 = Class.forName("com.xunmeng.pinduoduo.basekit.commonutil.MD5Utils", false, cl)
-            val digest = md5.getDeclaredMethod("digest", String::class.java)
-            (digest.invoke(null, raw) as? String)?.takeIf { it.isNotEmpty() }
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "device_id capture failed: ${t.javaClass.simpleName}: ${t.message}")
-            null
-        }
-    }
-
-    /** Non-sensitive cookies only; tokens/uid cookies stay out of module config. */
-    private val COOKIE_ALLOW = setOf(
-        "api_uid", "acid", "JSESSIONID", "pdd_vds", "language", "currency", "region",
-    )
-
-    private val cookieMap = java.util.concurrent.ConcurrentHashMap<String, String>()
-
-    private fun mergeCookies(list: List<*>) {
-        for (c in list) {
-            if (c == null) continue
-            val name = field(c, "a")
-            val value = field(c, "b")
-            if (name.isEmpty() || value.isEmpty() || name !in COOKIE_ALLOW) continue
-            cookieMap[name] = value
-        }
-    }
-
-    private fun buildCookieHeader(): String {
-        val sb = StringBuilder()
-        for (name in COOKIE_ALLOW) {
-            val value = cookieMap[name] ?: continue
-            if (sb.isNotEmpty()) sb.append("; ")
-            sb.append(name).append('=').append(value)
-        }
-        return sb.toString()
-    }
-
     private val lastPddIdentityRef = java.util.concurrent.atomic.AtomicReference("")
+    private val responses = PddResponseQueue()
 
     private fun handle(module: XposedModule, source: String, text: String) {
         val hasIdentity = text.contains("identification_code")
@@ -983,17 +428,16 @@ object PddHooks {
             module.log(Log.WARN, TAG, "CommonCallback missing: $t")
             return out
         }
-        val seen = java.util.concurrent.atomic.AtomicInteger(0)
         for (name in arrayOf("parseResponseString", "parseResponseStringWrapper")) {
             try {
                 val m = cls.getDeclaredMethod(name, String::class.java)
                 module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
                     val s = chain.getArg(0) as? String
                     if (s != null) {
-                        if (seen.incrementAndGet() <= 4) {
-                            module.log(Log.INFO, TAG, "cb.$name seen len=${s.length} head=${s.take(100).replace('\n', ' ')}")
+                        val owner = cachedUid
+                        responses.offer(s) { body ->
+                            if (owner == cachedUid) handle(module, "callback.$name", body)
                         }
-                        handle(module, "callback.$name", s)
                     }
                     chain.proceed()
                 }
@@ -1005,189 +449,6 @@ object PddHooks {
         return out
     }
 
-    private fun hookGson(module: XposedModule, cl: ClassLoader): List<String> {
-        val out = ArrayList<String>()
-        try {
-            val g = Class.forName("com.google.gson.Gson", false, cl)
-            try {
-                val mType = g.getDeclaredMethod("fromJson", String::class.java, java.lang.reflect.Type::class.java)
-                module.hook(mType).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                    val s = chain.getArg(0) as? String
-                    if (s != null && s.length < 1_500_000) handle(module, "gson.fromJson(T)", s)
-                    val ret = chain.proceed()
-                    inspectModelResult(module, ret)
-                    ret
-                }
-                out.add("gson.fromJson(String,Type)")
-            } catch (t: Throwable) {
-                module.log(Log.WARN, TAG, "Gson(String,Type) hook skipped: $t")
-            }
-            try {
-                val mClass = g.getDeclaredMethod("fromJson", String::class.java, Class::class.java)
-                module.hook(mClass).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                    val s = chain.getArg(0) as? String
-                    if (s != null && s.length < 1_500_000) handle(module, "gson.fromJson(C)", s)
-                    val ret = chain.proceed()
-                    inspectModelResult(module, ret)
-                    ret
-                }
-                out.add("gson.fromJson(String,Class)")
-            } catch (t: Throwable) {
-                module.log(Log.WARN, TAG, "Gson(String,Class) hook skipped: $t")
-            }
-            // Also catch Reader-based Gson deserialization AFTER Gson populates POJO fields (never consumes Reader).
-            try {
-                val mReader = g.getDeclaredMethod("fromJson", java.io.Reader::class.java, java.lang.reflect.Type::class.java)
-                module.hook(mReader).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                    val ret = chain.proceed()
-                    inspectModelResult(module, ret)
-                    ret
-                }
-                out.add("gson.fromJson(Reader,Type)")
-            } catch (t: Throwable) {
-                module.log(Log.WARN, TAG, "Gson(Reader,Type) hook skipped: $t")
-            }
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "Gson hook skipped: $t")
-        }
-        return out
-    }
-
-    private val inJsonHook = object : ThreadLocal<Boolean>() {
-        override fun initialValue(): Boolean = false
-    }
-
-    /**
-     * Ultra-cheap selective JSONObject(String) hook for PDD endpoints that bypass CommonCallback/Gson
-     * (e.g. Lego / trackbox / express_trackbox H5 bridges). Only parses when logistics keywords appear,
-     * with a ThreadLocal guard to prevent recursion when JsonScan constructs JSONObject.
-     */
-    private fun hookJsonObject(module: XposedModule, cl: ClassLoader): List<String> {
-        val out = ArrayList<String>()
-        try {
-            val ctor = JSONObject::class.java.getDeclaredConstructor(String::class.java)
-            module.hook(ctor).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                if (inJsonHook.get() != true) {
-                    val s = chain.getArg(0) as? String
-                    if (s != null && s.length in 32..1_500_000 && looksLikePddLogisticsJson(s)) {
-                        inJsonHook.set(true)
-                        try {
-                            handle(module, "json.ctor", s)
-                        } finally {
-                            inJsonHook.set(false)
-                        }
-                    }
-                }
-                chain.proceed()
-            }
-            out.add("JSONObject(String)")
-        } catch (t: Throwable) {
-            module.log(Log.WARN, TAG, "JSONObject hook skipped: $t")
-        }
-        return out
-    }
-
-    private fun looksLikePddLogisticsJson(s: String): Boolean =
-        s.contains("\"pick_code\"") ||
-            s.contains("\"verify_code\"") ||
-            s.contains("\"sign_code\"") ||
-            s.contains("\"pickupCodeTip\"") ||
-            s.contains("\"combine_track_list\"") ||
-            s.contains("\"package_list\"") ||
-            s.contains("\"package_out_list\"") ||
-            s.contains("\"cabinet_info\"") ||
-            s.contains("\"identification_code\"") ||
-            s.contains("\"express_hint\"") ||
-            s.contains("\"ertracking_number\"") ||
-            (s.contains("\"tracking_number\"") && (s.contains("\"traces\"") || s.contains("\"shipping_name\"") || s.contains("\"station")))
-
-    /** Inspects deserialized PDD express POJOs AFTER Gson finishes populating their fields. */
-    private fun inspectModelResult(module: XposedModule, obj: Any?) {
-        if (obj == null) return
-        val name = obj.javaClass.name
-        if (name != SEND_INFO && name != CABINET_RESULT && name != NEW_SHIPPING) return
-        try {
-            if (name == NEW_SHIPPING) {
-                val tn = field(obj, "trackingNumber")
-                val cab = rawField(obj, "cabinetInfo")
-                val cabCode = if (cab != null) field(cab, "code") else ""
-                if (tn.isEmpty() && cabCode.isEmpty()) return
-                val o = JSONObject()
-                if (tn.isNotEmpty()) o.put("tracking_number", tn)
-                val carrier = field(obj, "shippingName")
-                if (carrier.isNotEmpty()) o.put("shipping_name", carrier)
-                val orderSn = field(obj, "orderSn")
-                if (orderSn.isNotEmpty()) o.put("order_sn", orderSn)
-                val phone = field(obj, "phone")
-                if (phone.isNotEmpty()) o.put("phone", phone)
-                if (cab != null) {
-                    val co = JSONObject()
-                    if (cabCode.isNotEmpty()) co.put("verify_code", cabCode)
-                    val addr = field(cab, "address")
-                    if (addr.isNotEmpty()) co.put("cabinet_address", addr)
-                    val vnAddr = field(cab, "vnCabinetAddress")
-                    if (vnAddr.isNotEmpty()) co.put("vn_cabinet_address", vnAddr)
-                    val vn = field(cab, "virtualNumber")
-                    if (vn.isNotEmpty()) co.put("virtual_number", vn)
-                    if (co.length() > 0) o.put("cabinet_info", co)
-                }
-                val signInfo = rawField(obj, "signCodeInfo")
-                if (signInfo != null) {
-                    val sc = field(signInfo, "f31630a").ifEmpty { field(signInfo, "signCode") }
-                    if (sc.isNotEmpty()) o.put("sign_code_info", JSONObject().put("sign_code", sc))
-                }
-                val tracesObj = rawField(obj, "traces") as? List<*>
-                if (!tracesObj.isNullOrEmpty()) {
-                    val arr = JSONArray()
-                    for (tr in tracesObj.take(3)) {
-                        if (tr == null) continue
-                        val to = JSONObject()
-                        val tag = field(tr, "statusTag").ifEmpty { field(tr, "status") }
-                        val info = field(tr, "info")
-                        val time = field(tr, "time")
-                        if (tag.isNotEmpty()) to.put("statusTag", tag)
-                        if (info.isNotEmpty()) to.put("info", info)
-                        if (time.isNotEmpty()) to.put("time", time)
-                        if (to.length() > 0) arr.put(to)
-                    }
-                    if (arr.length() > 0) o.put("traces", arr)
-                }
-                handle(module, "model.NewShipping", JSONObject().put("shipping", o).toString())
-            } else if (name == SEND_INFO) {
-                val code = field(obj, "code")
-                if (code.isNotEmpty()) {
-                    val o = JSONObject()
-                    o.put("verify_code", code)
-                    val vn = field(obj, "virtualNumber")
-                    if (vn.isNotEmpty()) o.put("virtual_number", vn)
-                    val vnAddr = field(obj, "vnCabinetAddress")
-                    if (vnAddr.isNotEmpty()) o.put("vn_cabinet_address", vnAddr)
-                    val addr = field(obj, "address")
-                    if (addr.isNotEmpty()) o.put("cabinet_address", addr)
-                    handle(module, "model.CabinetSendInfo", JSONObject().put("cabinet_info", o).toString())
-                }
-            } else {
-                val code = field(obj, "code")
-                if (code.isNotEmpty()) {
-                    val o = JSONObject()
-                    o.put("code", code)
-                    val addr = field(obj, "address")
-                    if (addr.isNotEmpty()) o.put("address", addr)
-                    val company = field(obj, "companyName")
-                    if (company.isNotEmpty()) o.put("companyName", company)
-                    val tip = field(obj, "pickupCodeTip")
-                    if (tip.isNotEmpty()) o.put("pickupCodeTip", tip)
-                    val contact = field(obj, "contactPhone")
-                    if (contact.isNotEmpty()) o.put("contactPhone", contact)
-                    val st = field(obj, "status")
-                    if (st.isNotEmpty()) o.put("status", st)
-                    handle(module, "model.CabinetInfo.Result", JSONObject().put("result", o).toString())
-                }
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
     private fun hookCard(module: XposedModule, cl: ClassLoader): List<String> {
         val out = ArrayList<String>()
         try {
@@ -1195,7 +456,12 @@ object PddHooks {
             val m = cls.getDeclaredMethod("i2", JSONArray::class.java)
             module.hook(m).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
                 val arr = chain.getArg(0) as? JSONArray
-                if (arr != null) handle(module, "card.i2", arr.toString())
+                if (arr != null && arr.length() in 1..100) {
+                    val owner = cachedUid
+                    responses.offer(arr.toString()) { body ->
+                        if (owner == cachedUid) handle(module, "card.i2", body)
+                    }
+                }
                 chain.proceed()
             }
             out.add("card.i2(JSONArray)")
@@ -1207,53 +473,65 @@ object PddHooks {
 
     private fun hookAccount(module: XposedModule, cl: ClassLoader): List<String> {
         val out = ArrayList<String>()
-        val logger: (String) -> Unit = { msg -> module.log(Log.INFO, TAG, msg) }
         val userCls = try {
             Class.forName(PDD_USER, false, cl)
         } catch (t: Throwable) {
             module.log(Log.WARN, TAG, "PDD user class missing: $t")
             null
         }
-        var xMethod: java.lang.reflect.Method? = null
-        val dMethod = try {
-            userCls?.getDeclaredMethod("D")
+        val adapterUserCls = try {
+            Class.forName(PDD_USER_ADAPTER, false, cl)
         } catch (_: Throwable) {
             null
         }
-        val rMethod = try {
-            userCls?.getDeclaredMethod("R")
-        } catch (_: Throwable) {
-            null
+        fun staticStringGetter(cls: Class<*>?, vararg names: String): java.lang.reflect.Method? {
+            if (cls == null) return null
+            for (name in names) {
+                val m = try {
+                    cls.getDeclaredMethod(name)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (m != null &&
+                    java.lang.reflect.Modifier.isStatic(m.modifiers) &&
+                    m.returnType == String::class.java
+                ) {
+                    return m
+                }
+            }
+            return null
         }
-        userDMethod = dMethod
-        userRMethod = rMethod
+        // PDD v8.28.0 uses q1.e.{D, R, X}, while v8.34.0 shifted them to q1.e.{F, T, Z}
+        // (with D/R/X now returning long/int/q1.f). Prefer the unobfuscated adapter_sdk
+        // getters for uid/nickname and verify static String return types on q1.e fallbacks.
+        userDMethod = staticStringGetter(userCls, "D", "F")
+        userRMethod = staticStringGetter(adapterUserCls, "getNickName") ?: staticStringGetter(userCls, "R", "T")
+        userXMethod = staticStringGetter(adapterUserCls, "getUserUid") ?: staticStringGetter(userCls, "X", "Z")
         if (userCls != null) {
             try {
-                val x = userCls.getDeclaredMethod("X")
-                xMethod = x
-                userXMethod = x
-                // HOT PATH (called thousands of times/sec on PDD's main thread after login):
-                // NEVER call userXMethod / readPinUserFile / IPC synchronously here! Only
-                // observe uid changes in O(1) memory and hand off session sync to pddWorker.
-                module.hook(x).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
-                    val r = chain.proceed()
-                    val uid = r as? String
-                    if (!uid.isNullOrEmpty() && uid != cachedUid && inSessionRead.get() != true) {
-                        cachedUid = uid
-                        scheduleSessionSync(module, uid)
-                    }
-                    r
-                }
-                out.add("q1.e.X()")
-            } catch (t: Throwable) {
-                module.log(Log.WARN, TAG, "q1.e.X hook skipped: $t")
-            }
-            try {
-                val j = userCls.getDeclaredMethod(
-                    "j",
-                    String::class.java, String::class.java, String::class.java, String::class.java, Boolean::class.javaPrimitiveType,
+                val loginParams = arrayOf<Class<*>>(
+                    String::class.java,
+                    String::class.java,
+                    String::class.java,
+                    String::class.java,
+                    java.lang.Boolean.TYPE,
                 )
-                module.hook(j).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
+                val loginMethod = arrayOf("j", "k").firstNotNullOfOrNull { name ->
+                    try {
+                        userCls.getDeclaredMethod(name, *loginParams).takeIf {
+                            java.lang.reflect.Modifier.isStatic(it.modifiers) && it.returnType == java.lang.Void.TYPE
+                        }
+                    } catch (_: NoSuchMethodException) {
+                        null
+                    }
+                } ?: userCls.declaredMethods.firstOrNull { m ->
+                    val mod = m.modifiers
+                    java.lang.reflect.Modifier.isStatic(mod) &&
+                        java.lang.reflect.Modifier.isSynchronized(mod) &&
+                        m.returnType == java.lang.Void.TYPE &&
+                        m.parameterTypes.contentEquals(loginParams)
+                } ?: throw NoSuchMethodException("q1.e.j/k(String, String, String, String, boolean)")
+                module.hook(loginMethod).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept { chain ->
                     val r = chain.proceed()
                     // (access_token, uid, uin, login_time, bool) — never log access_token.
                     val tokenArg = (chain.getArg(0) as? String).orEmpty().trim()
@@ -1267,9 +545,9 @@ object PddHooks {
                     }
                     r
                 }
-                out.add("q1.e.j(login)")
+                out.add("q1.e.${loginMethod.name}(login)")
             } catch (t: Throwable) {
-                module.log(Log.WARN, TAG, "q1.e.j hook skipped: $t")
+                module.log(Log.WARN, TAG, "q1.e login hook skipped: $t")
             }
         }
         // Account supplier: pure lock-free in-memory read (never recurses into q1.e.X() or does
@@ -1329,9 +607,10 @@ object PddHooks {
     }
 
     /**
-     * Reads `(uid, accessToken, nickname)` from PDD's in-memory `q1.e` (`D()` / `R()`, and `X()`
-     * ONLY when [allowInvokeX] is true and guarded against re-entrancy), falling back to
-     * plaintext `pinUserFile` only when memory lacks uid or token.
+     * Reads `(uid, accessToken, nickname)` from PDD's in-memory user getters (adapter_sdk
+     * `PDDUser` / `q1.e`, with UID getter invoked ONLY when [allowInvokeX] is true and guarded
+     * against re-entrancy), falling back to plaintext `pinUserFile` only when memory lacks uid
+     * or token.
      */
     private fun readAppSession(
         fallbackUid: String = "",
@@ -1386,19 +665,5 @@ object PddHooks {
         }
     }
 
-    private fun rawField(obj: Any, name: String): Any? {
-        var c: Class<*>? = obj.javaClass
-        while (c != null) {
-            try {
-                val f = c.getDeclaredField(name)
-                f.isAccessible = true
-                return f.get(obj)
-            } catch (_: NoSuchFieldException) {
-                c = c.superclass
-            }
-        }
-        return null
-    }
 
-    private fun field(obj: Any, name: String): String = rawField(obj, name)?.toString() ?: ""
 }

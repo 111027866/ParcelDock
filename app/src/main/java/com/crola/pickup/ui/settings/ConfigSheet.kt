@@ -201,7 +201,7 @@ private fun ConfigSheetContent(controller: PickupController, onDismiss: () -> Un
         Text("常驻手机号", style = Type.eyebrow, color = c.inkFaint)
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "用于按尾号匹配已采集/已保存凭证的账号并自动刷新；只保存数字，留空即不启用（注：拼多多/菜鸟无公开按纯手机号查件接口，仍需先登录账号或启用 Hook）。",
+            text = "仅用于匹配已添加的账号。只保存数字，可留空。请先登录对应平台，单独填写手机号无法查询包裹。",
             style = Type.meta,
             color = c.inkSoft,
         )
@@ -300,7 +300,7 @@ private fun ConfigSheetContent(controller: PickupController, onDismiss: () -> Un
                 Text("自动获取", style = Type.bodyStrong, color = c.ink)
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    text = "打开拼多多 / 菜鸟的取件码页面时自动捕获并回填",
+                    text = "自动刷新已登录账号的包裹和取件码",
                     style = Type.caption,
                     color = c.inkFaint,
                 )
@@ -389,13 +389,13 @@ private fun ConfigSheetContent(controller: PickupController, onDismiss: () -> Un
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.size(6.dp).clip(CircleShape).background(c.accent))
                 Spacer(Modifier.width(7.dp))
-                Text("作用域", style = Type.eyebrow, color = c.inkFaint)
+                Text("进阶自动同步", style = Type.eyebrow, color = c.inkFaint)
                 Spacer(Modifier.weight(1f))
                 Text("拼多多 · 菜鸟", style = Type.monoSmall, color = c.inkSoft)
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "需在 LSPosed 管理器中启用本模块并勾选这两个作用域；未勾选时不会采集到任何数据。",
+                text = "需要手机已 Root。在 LSPosed 中启用取件码助手并勾选要同步的应用。使用内置登录或悬浮识码可跳过此项。",
                 style = Type.caption,
                 color = c.inkSoft,
             )

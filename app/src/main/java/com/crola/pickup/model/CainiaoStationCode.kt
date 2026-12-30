@@ -5,12 +5,16 @@ object CainiaoStationCode {
     const val IMPORT_WINDOW_MS = 2 * 60_000L
     const val XNST_WINDOW_MS = 3 * 60_000L
     private const val MAX_WINDOW_MS = 30 * 60_000L
-    private val shape = Regex("CS[A-Za-z0-9]{18}")
-    private val xnstShape = Regex("XNST[A-Za-z0-9]{16}")
+    private val shape = Regex("CS[A-Za-z0-9]{18}|XNST[0-9]{15,16}")
+    fun isTaobao(value: String) = value.startsWith("XNST") && isWellFormed(value)
+    fun isPreferred(value: String) = isTaobao(value) || (value.startsWith("CS80") && isWellFormed(value))
+    const val SOURCE_TAOBAO_PAGE = "h5_page"
+    const val SOURCE_TAOBAO_LIVE = "h5_page_live"
+    const val LIVE_DISPLAY_MS = 90_000L
 
     fun isWellFormed(value: String) = shape.matches(value)
-    fun isXnst(value: String) = xnstShape.matches(value)
-    fun acceptsManual(value: String) = (isWellFormed(value) && !value.startsWith("CS20")) || isXnst(value)
+    fun isXnst(value: String) = isTaobao(value)
+    fun acceptsManual(value: String) = isWellFormed(value) && !value.startsWith("CS20")
 
     /**
      * Outbound code captured from the Cainiao app's own identity response (the code the app
@@ -32,15 +36,16 @@ object CainiaoStationCode {
     const val SOURCE_H5_XNST = "h5_xnst"
 
     private val stationSources = setOf(
-        "h5_guoguo", "h5_station", SOURCE_H5_XNST, "broker", SOURCE_APP, SOURCE_LOCAL_TOTP, "screen_barcode",
+        SOURCE_TAOBAO_PAGE, SOURCE_TAOBAO_LIVE, SOURCE_H5_XNST, "h5_guoguo", "h5_station", "broker", SOURCE_APP, SOURCE_LOCAL_TOTP, "screen_barcode",
     )
 
-    // The Taobao mini-program CS20 code was rejected at the user's station. Never edit its prefix.
-    // Campus Cainiao Station miniapp uses 20-char `XNST...` identity codes (`h5_xnst`).
-    fun accepts(code: String, source: String): Boolean = when {
-        source == SOURCE_H5_XNST -> isXnst(code)
-        else -> source in stationSources && isWellFormed(code) && !code.startsWith("CS20") &&
-            (source != "screen_barcode" || code.startsWith("CS8"))
+    // Preserve the provider's exact payload. XNST belongs to Taobao, never to an offline seed.
+    fun accepts(code: String, source: String): Boolean {
+        if (source !in stationSources || !acceptsManual(code)) return false
+        if (source == SOURCE_H5_XNST) return isTaobao(code)
+        if (source == SOURCE_TAOBAO_PAGE || source == SOURCE_TAOBAO_LIVE) return isPreferred(code)
+        if (isTaobao(code)) return source == "screen_barcode" || source.startsWith("h5_")
+        return source != "screen_barcode" || code.startsWith("CS8")
     }
 
     // These are *display* limits. Do not infer validity from a prefix or extend a short TTL.
@@ -98,6 +103,7 @@ object CainiaoStationCode {
         val until = cfg.cainiaoIdentityExpireAt
         if (account != null && cfg.cainiaoIdentityUid != account) return null
         if (!accepts(code, source) || until <= now || until > now + MAX_WINDOW_MS) return null
+        if (source == SOURCE_TAOBAO_LIVE && until > now + LIVE_DISPLAY_MS) return null
         if (source == SOURCE_LOCAL_TOTP && cfg.cainiaoTotpSeed.isNotEmpty() &&
             !cfg.cainiaoTotpSeed.contains("\"codeTypeVerified\":true")
         ) return null

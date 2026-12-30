@@ -44,9 +44,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.PathEffect
@@ -310,35 +309,24 @@ fun rememberShimmer(): Brush {
     )
 }
 
-private val LogoBarWidths = floatArrayOf(0.08f, 0.05f, 0.11f, 0.05f, 0.07f)
-
-/** Product logomark: an ink tile holding a printed label strip with bars. */
+/** Use the same artwork as the launcher, sampled to the size of a header icon. */
 @Composable
 fun LogoMark(modifier: Modifier = Modifier) {
-    val c = Tokens.colors
-    Canvas(modifier) {
-        val r = size.minDimension * 0.3f
-        drawRoundRect(color = c.ink, cornerRadius = CornerRadius(r, r))
-        val l = size.width * 0.24f
-        val t = size.height * 0.31f
-        val w = size.width * 0.52f
-        val h = size.height * 0.38f
-        drawRoundRect(
-            color = c.onLabel,
-            topLeft = Offset(l, t),
-            size = Size(w, h),
-            cornerRadius = CornerRadius(size.minDimension * 0.08f, size.minDimension * 0.08f),
-        )
-        val barColor = c.ink
-        val by = t + h * 0.26f
-        val bh = h * 0.48f
-        var x = l + w * 0.14f
-        for (ww in LogoBarWidths) {
-            val bw = w * ww
-            drawRect(color = barColor, topLeft = Offset(x, by), size = Size(bw, bh))
-            x += bw + w * 0.055f
+    val resources = androidx.compose.ui.platform.LocalContext.current.resources
+    val image = remember(resources) {
+        val options = android.graphics.BitmapFactory.Options().apply {
+            inScaled = false
+            inSampleSize = 8
         }
+        android.graphics.BitmapFactory.decodeResource(resources, com.crola.pickup.R.drawable.launcher_art, options)
+            .asImageBitmap()
     }
+    androidx.compose.foundation.Image(
+        bitmap = image,
+        contentDescription = null,
+        contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+        modifier = modifier.clip(RoundedCornerShape(26)),
+    )
 }
 
 /** Generic destructive confirmation, damped in with a spring and out with a fade. */

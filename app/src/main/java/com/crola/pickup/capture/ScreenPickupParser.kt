@@ -105,7 +105,7 @@ object ScreenPickupParser {
     private val BRACKET_STATION = Regex("""【([\u4e00-\u9fa5A-Za-z0-9·]{2,20})】""")
     private val SHELF_REGEX = Regex("""(\d{1,2}号?货架|\d{1,2}排\d{1,2}层|[A-Za-z]?\d{1,2}号?柜|\d{1,2}号?区)""")
 
-    private val CAINIAO_IDENTITY_RE = Regex("""(?<![A-Za-z0-9])(CS[A-Za-z0-9]{14,24})(?![A-Za-z0-9])""")
+    private val CAINIAO_IDENTITY_RE = Regex("""(?<![A-Za-z0-9])(CS[A-Za-z0-9]{14,24}|XNST[0-9]{15})(?![A-Za-z0-9])""")
     private val PDD_IDENTITY_RE = Regex("""(?<![A-Za-z0-9])(dd\d{20,32})(?![A-Za-z0-9])""", RegexOption.IGNORE_CASE)
     private val OUTBOUND_CODE_RE = Regex("""(?:出库码|身份码|扫码取件|取件条码)[：:\s]*([A-Za-z0-9]{8,34})""")
 
@@ -670,7 +670,7 @@ object ScreenPickupParser {
         if (cand.length !in 10..22) return false
         if (cand.equals(cnOutbound, ignoreCase = true) || cand.equals(pddOutbound, ignoreCase = true)) return false
         // Never mistake Cainiao CS... or PDD dd... outbound identity barcodes for tracking numbers
-        if (cand.startsWith("CS") && cand.length >= 14) return false
+        if (cand.startsWith("XNST", true) || cand.startsWith("CS") && cand.length >= 14) return false
         if (cand.startsWith("DD") && cand.length >= 20 && cand.drop(2).all { it.isDigit() }) return false
         val digits = cand.count { it.isDigit() }
         if (digits < 9) return false
@@ -728,7 +728,7 @@ object ScreenPickupParser {
         val mentionsPdd = fullText.contains("拼多多") || fullText.contains("多多驿站") || fullText.contains("多多买菜")
         val mentionsCainiao = fullText.contains("菜鸟") || fullText.contains("裹裹") || fullText.contains("身份码")
 
-        if (mentionsCainiao || fullText.contains("出库码")) {
+        if (mentionsCainiao || fullText.contains("出库码") || fullText.contains("XNST")) {
             CAINIAO_IDENTITY_RE.find(fullText)?.let { cn = it.groupValues[1] }
         }
         PDD_IDENTITY_RE.find(fullText)?.let { pdd = it.groupValues[1].lowercase(Locale.ROOT) }
@@ -746,7 +746,8 @@ object ScreenPickupParser {
             }
             if (candidate.length >= 10 && !PHONE_HYPHEN.matches(candidate) && !PLAIN_MOBILE.matches(candidate)) {
                 when {
-                    candidate.startsWith("CS", ignoreCase = true) -> if (cn.isEmpty()) cn = candidate.uppercase(Locale.ROOT)
+                    candidate.startsWith("CS", ignoreCase = true) || candidate.startsWith("XNST", true) ->
+                        if (cn.isEmpty()) cn = candidate
                     mentionsPdd && !mentionsCainiao -> if (pdd.isEmpty()) pdd = candidate
                     mentionsCainiao && !mentionsPdd -> if (cn.isEmpty()) cn = candidate
                 }
@@ -834,7 +835,7 @@ object ScreenPickupParser {
         if (ORDER_HYPHEN.matches(code)) return false
         if (code.startsWith("202") && code.contains('-')) return false
         if (code.startsWith("19") && code.length >= 8 && code.contains('-')) return false
-        if (code.startsWith("CS") && code.length >= 10) return false
+        if (code.startsWith("XNST", true) || code.startsWith("CS") && code.length >= 10) return false
         if (code.startsWith("DD") && code.length >= 12) return false
         if (TRACKING_PREFIXED.matches(code)) return false
         val digits = code.count { it.isDigit() }

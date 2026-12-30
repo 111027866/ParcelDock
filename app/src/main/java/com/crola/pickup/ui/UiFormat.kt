@@ -41,6 +41,7 @@ fun appColor(app: String, c: PickupColors): androidx.compose.ui.graphics.Color =
     Apps.CAINIAO -> c.cainiao
     Apps.JD -> c.jd
     Apps.DOUYIN -> c.douyin
+    Apps.XIANYU -> androidx.compose.ui.graphics.Color(0xFFDE9A14)
     Apps.SCREEN -> c.accent
     else -> c.inkFaint
 }

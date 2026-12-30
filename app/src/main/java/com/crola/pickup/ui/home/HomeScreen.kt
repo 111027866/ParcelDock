@@ -1,5 +1,6 @@
 package com.crola.pickup.ui.home
 
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -91,6 +92,10 @@ import androidx.compose.ui.unit.sp
 import com.crola.pickup.capture.FloatingCaptureController
 import com.crola.pickup.model.Apps
 import com.crola.pickup.service.AutoFetch
+import com.crola.pickup.standalone.StandaloneActivity
+import com.crola.pickup.standalone.pdd.PddStandaloneActivity
+import com.crola.pickup.standalone.xianyu.XianyuActivity
+import com.crola.pickup.standalone.xianyu.XianyuWeb
 import com.crola.pickup.store.AccountRow
 import com.crola.pickup.ui.OutboundChannel
 import com.crola.pickup.ui.ParcelState
@@ -118,6 +123,7 @@ import com.crola.pickup.ui.theme.Space
 import com.crola.pickup.ui.theme.Tokens
 import com.crola.pickup.ui.theme.Type
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -142,6 +148,7 @@ fun HomeScreen(
     active: Boolean,
     onOpenParcel: (ParcelUi) -> Unit,
     onOpenSettings: () -> Unit,
+    onManageAccounts: () -> Unit,
     bottomReserve: Dp,
     modifier: Modifier = Modifier,
 ) {
@@ -158,6 +165,8 @@ fun HomeScreen(
     val selectedUid = controller.selectedUid
     val loading = controller.loading
     val error = controller.error
+    val firstUse = !loading && error == null && parcelUis.isEmpty() && accounts.isEmpty() &&
+        controller.credentials.isEmpty()
     val floatingRunning by FloatingCaptureController.running.collectAsState()
 
     var searching by rememberSaveable { mutableStateOf(false) }
@@ -172,6 +181,14 @@ fun HomeScreen(
 
     val normalized = query.trim()
     val normalizedLower = remember(normalized) { normalized.lowercase() }
+    val xianyuCount = remember(controller.defaultAllUis) {
+        controller.defaultAllUis.count { it.parcel.purchase.label(it.parcel.app) == "闲鱼" }
+    }
+    var onlyXianyu by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(selectedUid, xianyuCount > 0) {
+        if (selectedUid != null || xianyuCount == 0) onlyXianyu = false
+    }
+    val showXianyu = onlyXianyu && selectedUid == null && xianyuCount > 0
 
     val buckets = remember(
         parcelUis,
@@ -181,8 +198,9 @@ fun HomeScreen(
         controller.defaultPicked,
         selectedUid,
         normalizedLower,
+        showXianyu,
     ) {
-        if (selectedUid == null && normalizedLower.isEmpty()) {
+        if (selectedUid == null && normalizedLower.isEmpty() && !showXianyu) {
             Triple(controller.defaultReady, controller.defaultTransit, controller.defaultPicked)
         } else {
             val source = if (selectedUid == null) controller.defaultAllUis else parcelUis
@@ -190,6 +208,7 @@ fun HomeScreen(
             val transit = ArrayList<ParcelUi>()
             val picked = ArrayList<ParcelUi>()
             for (ui in source) {
+                if (showXianyu && ui.parcel.purchase.label(ui.parcel.app) != "闲鱼") continue
                 if ((selectedUid == null || "${ui.parcel.app}|${ui.accountUid}" == selectedUid) && ui.matchesLowerNeedle(normalizedLower)) {
                     when (ui.state) {
                         ParcelState.READY -> ready.add(ui)
@@ -252,10 +271,12 @@ fun HomeScreen(
             scope.launch {
                 pullSyncing = true
                 try {
+                    val xianyu = async { XianyuWeb.refresh(context) }
                     withContext(Dispatchers.IO) {
                         runCatching { AutoFetch.forceRefreshNow(context.applicationContext) }
                     }
                     controller.ensureOutboundFresh(context, outboundChannel, force = true)
+                    xianyu.await()?.let { android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_SHORT).show() }
                     controller.refresh(initial = false, silent = false)
                 } finally {
                     pullSyncing = false
@@ -318,6 +339,22 @@ fun HomeScreen(
                 }
             }
 
+            if (firstUse && !searching) {
+                item(key = "start") {
+                    QuickStart(onManageAccounts, onOpenSettings)
+                }
+            } else if (!loading && !searching && controller.credentials.map { it.app }.distinct().size == 1) {
+                item(key = "connected") {
+                    Row(Modifier.fillMaxWidth().padding(horizontal = Space.xl, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text(if (parcelUis.isEmpty()) "已添加账号，暂时没有包裹" else "已连接 1 个平台",
+                            Modifier.weight(1f), style = Type.meta, color = c.inkSoft)
+                        Text("添加其他平台", style = Type.meta, color = c.accent,
+                            modifier = Modifier.clickable(onClick = onManageAccounts).padding(vertical = 12.dp))
+                    }
+                }
+            }
+
             // ── Always-available global outbound barcode (菜鸟出库 ⇄ 拼多多出库) ──────────
             item(key = "outbound", contentType = "outbound") {
                 GlobalOutboundCard(
@@ -349,14 +386,17 @@ fun HomeScreen(
                 )
             }
 
-            // Single-row compact account chips (only shown when >1 account exists)
-            if (visibleAccounts.size > 1) {
+            // Show the cross-account channel even when only Cainiao has been linked.
+            if (visibleAccounts.size > 1 || xianyuCount > 0) {
                 item(key = "rail", contentType = "rail") {
                     AccountRail(
                         accounts = visibleAccounts,
                         selectedUid = selectedUid,
                         totalParcels = counts.second,
-                        onSelect = { controller.select(it) },
+                        xianyuCount = xianyuCount,
+                        onlyXianyu = showXianyu,
+                        onXianyu = { controller.select(null); onlyXianyu = true },
+                        onSelect = { onlyXianyu = false; controller.select(it) },
                     )
                 }
             }
@@ -375,14 +415,15 @@ fun HomeScreen(
                     item(key = "skeleton", contentType = "skeleton") { SkeletonList() }
                 }
 
+                firstUse && !searching -> Unit
                 scopedCount == 0 -> {
                     item(key = "empty", contentType = "state") {
                         EmptyState(
                             query = normalized,
                             searching = searching,
-                            hasAnyData = parcelUis.isNotEmpty() || accounts.isNotEmpty(),
-                            onOpenSettings = onOpenSettings,
-                            onClearSearch = { query = "" },
+                            hasAnyData = parcelUis.isNotEmpty(),
+                            onOpenSettings = onManageAccounts,
+                            onClearSearch = { query = ""; onlyXianyu = false; controller.select(null) },
                         )
                     }
                 }
@@ -492,7 +533,7 @@ fun HomeScreen(
 }
 
 @Composable
-private fun HomeTopBar(
+internal fun HomeTopBar(
     readyCount: Int,
     totalCount: Int,
     floatingRunning: Boolean,
@@ -508,7 +549,7 @@ private fun HomeTopBar(
             .padding(top = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LogoMark(Modifier.size(28.dp))
+        LogoMark(Modifier.size(32.dp))
         Spacer(Modifier.width(9.dp))
         Text("取件码", style = Type.headline, color = c.ink)
         Spacer(Modifier.width(9.dp))
@@ -556,6 +597,9 @@ private fun AccountRail(
     accounts: List<AccountRow>,
     selectedUid: String?,
     totalParcels: Int,
+    xianyuCount: Int,
+    onlyXianyu: Boolean,
+    onXianyu: () -> Unit,
     onSelect: (String?) -> Unit,
 ) {
     val c = Tokens.colors
@@ -568,10 +612,13 @@ private fun AccountRail(
             CompactAccountChip(
                 title = "全部",
                 count = totalParcels,
-                selected = selectedUid == null,
+                selected = selectedUid == null && !onlyXianyu,
                 dot = null,
                 onClick = { onSelect(null) },
             )
+        }
+        if (xianyuCount > 0) item(key = "channel-xianyu", contentType = "acct_chip") {
+            CompactAccountChip("闲鱼", xianyuCount, onlyXianyu, appColor(Apps.XIANYU, c), onXianyu)
         }
         items(accounts, key = { it.app + "|" + it.uid }, contentType = { "acct_chip" }) { a ->
             CompactAccountChip(
@@ -763,6 +810,42 @@ private fun SkeletonRow(brush: Brush, last: Boolean) {
 }
 
 @Composable
+internal fun QuickStart(onManageAccounts: () -> Unit, onOpenSettings: () -> Unit) {
+    val c = Tokens.colors
+    val context = LocalContext.current
+    var advanced by rememberSaveable { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth().padding(horizontal = Space.xl, vertical = 8.dp)
+        .clip(PlateShape).background(c.surface).border(1.dp, c.hairline, PlateShape).padding(18.dp)) {
+        Text("免 Root 快速开始", style = Type.title, color = c.ink)
+        Spacer(Modifier.height(6.dp))
+        Text("先登录一个平台，取件码就会显示在这里。也可以点右上角的悬浮识码，直接识别短信或快递页面。",
+            style = Type.meta, color = c.inkSoft)
+        Spacer(Modifier.height(14.dp))
+        ActionButton("拼多多扫码登录", onClick = {
+            context.startActivity(Intent(context, PddStandaloneActivity::class.java))
+        }, modifier = Modifier.fillMaxWidth())
+        Spacer(Modifier.height(8.dp))
+        ActionButton("菜鸟 / 淘宝登录", onClick = {
+            context.startActivity(Intent(context, StandaloneActivity::class.java))
+        }, primary = false, modifier = Modifier.fillMaxWidth())
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("闲鱼登录", style = Type.meta, color = c.accent,
+                modifier = Modifier.clickable { context.startActivity(Intent(context, XianyuActivity::class.java)) }.padding(vertical = 14.dp))
+            Text("京东 / 抖音", style = Type.meta, color = c.accent,
+                modifier = Modifier.clickable(onClick = onManageAccounts).padding(vertical = 14.dp))
+            Text(if (advanced) "收起进阶设置" else "进阶自动同步", style = Type.meta, color = c.inkSoft,
+                modifier = Modifier.clickable { advanced = !advanced }.padding(vertical = 14.dp))
+        }
+        if (advanced) {
+            Text("需要手机已 Root。LSPosed 能让助手随拼多多或菜鸟 App 同步，普通用户可以跳过。",
+                style = Type.meta, color = c.inkSoft)
+            Spacer(Modifier.height(10.dp))
+            ActionButton("查看进阶设置", onClick = onOpenSettings, primary = false, modifier = Modifier.fillMaxWidth())
+        }
+    }
+}
+
+@Composable
 private fun EmptyState(
     query: String,
     searching: Boolean,
@@ -813,14 +896,14 @@ private fun EmptyState(
                 Text("还没有包裹记录", style = Type.title, color = c.ink)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "点右上角悬浮识码截取短信/页面取件码，或在 LSPosed 启用拼多多与菜鸟作用域自动采集。",
+                    text = "可下拉刷新，或点右上角悬浮识码，识别短信或页面上的取件码。",
                     style = Type.meta,
                     color = c.inkSoft,
                     textAlign = TextAlign.Center,
                 )
                 Spacer(Modifier.height(18.dp))
                 ActionButton(
-                    label = "配置常驻手机号",
+                    label = "管理平台账号",
                     icon = PickupIcons.Tune,
                     onClick = onOpenSettings,
                     primary = false,

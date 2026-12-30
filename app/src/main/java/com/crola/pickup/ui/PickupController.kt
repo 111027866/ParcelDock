@@ -12,8 +12,10 @@ import com.crola.pickup.model.Apps
 import com.crola.pickup.model.CainiaoStationCode
 import com.crola.pickup.model.ModuleConfig
 import com.crola.pickup.model.Parcel
+import com.crola.pickup.standalone.WebProfiles
 import com.crola.pickup.standalone.cainiao.CainiaoOutbound
 import com.crola.pickup.standalone.pdd.PddStandalone
+import com.crola.pickup.standalone.pdd.PddWebSync
 import com.crola.pickup.store.AccountRow
 import com.crola.pickup.store.CainiaoView
 import com.crola.pickup.store.CredentialRow
@@ -111,6 +113,7 @@ class PickupController(
     var refreshingPddCode by mutableStateOf(false)
         private set
     private var lastAutoPddFetchMs = 0L
+    private var lastPddUid: String? = null
     private var lastAutoCainiaoFetchMs = 0L
     private var lastCainiaoUid: String? = null
     private var cainiaoError by mutableStateOf("")
@@ -126,6 +129,14 @@ class PickupController(
     private val selectedCainiaoUid: String?
         get() = accounts.firstOrNull { it.selectionKey == selectedUid && it.app == Apps.CAINIAO }?.uid
 
+    private val selectedPddUid: String?
+        get() = accounts.firstOrNull { it.selectionKey == selectedUid && it.app == Apps.PDD }?.uid
+
+    private fun hasPddLogin() = credentials.any {
+        it.app == Apps.PDD && (it.webProfile.isNotEmpty() || it.token.isNotEmpty()) &&
+            (selectedPddUid == null || selectedPddUid == it.uid)
+    }
+
     private fun cainiaoOutbound(now: Long): OutboundCodeInfo {
         val uid = selectedCainiaoUid
         val display = CainiaoStationCode.select(config, uid, now)
@@ -138,18 +149,24 @@ class PickupController(
             }
             return OutboundCodeInfo(OutboundChannel.CAINIAO, "", issue)
         }
-        val label = when (display.source) {
-            "manual" -> "手动录入"
-            "screen_barcode" -> "截屏条码"
-            CainiaoStationCode.SOURCE_H5_XNST -> "菜鸟驿站码"
-            CainiaoStationCode.SOURCE_LOCAL_TOTP -> "菜鸟离线码"
-            "broker", "hook_passive" -> "菜鸟 App"
-            else -> "菜鸟在线码"
+        val label = when {
+            display.source == "manual" -> "手动录入"
+            display.source == "screen_barcode" -> "截屏条码"
+            display.source == CainiaoStationCode.SOURCE_H5_XNST -> "菜鸟驿站码"
+            CainiaoStationCode.isTaobao(display.code) -> "淘宝 XNST"
+            display.source == CainiaoStationCode.SOURCE_LOCAL_TOTP -> "菜鸟离线 CS80"
+            display.code.startsWith("CS80") -> "菜鸟 CS80"
+            display.code.startsWith("CS10") -> "兼容码 CS10"
+            else -> "菜鸟兼容码"
         }
-        val temporary = display.source == "manual" || display.source == "screen_barcode"
+        val hint = when (display.source) {
+            "manual", "screen_barcode" -> "临时展示"
+            CainiaoStationCode.SOURCE_TAOBAO_LIVE -> "自动更新"
+            else -> formatExpireHint(display.until, now)
+        }
         return OutboundCodeInfo(
             OutboundChannel.CAINIAO, display.code, label,
-            if (temporary) "临时展示" else formatExpireHint(display.until, now),
+            hint,
             isCustomOverride = display.source == "manual",
         )
     }
@@ -166,7 +183,8 @@ class PickupController(
             )
         }
         val official = config.pddIdentityCode.trim()
-        if (official.isNotEmpty() && config.pddIdentityExpireAt > now) {
+        if (official.isNotEmpty() && config.pddIdentityExpireAt > now &&
+            (selectedPddUid == null || selectedPddUid == config.pddIdentityUid)) {
             return OutboundCodeInfo(
                 channel = OutboundChannel.PDD,
                 code = official,
@@ -179,7 +197,7 @@ class PickupController(
         return OutboundCodeInfo(
             channel = OutboundChannel.PDD,
             code = "",
-            sourceLabel = if (credentials.any { it.app == Apps.PDD && it.token.isNotEmpty() }) "同步中" else "未登录",
+            sourceLabel = if (hasPddLogin()) "同步中" else "未登录",
         )
     }
 
@@ -237,10 +255,10 @@ class PickupController(
                     codeTotal = withCode,
                     config = db.config(),
                     counts = accs.size to dedupedAll.size,
-                    credentials = db.credentials(Apps.PDD) +
+                    credentials = db.credentials(Apps.PDD) + db.pddWebLogins() +
                         db.credentials(Apps.CAINIAO) +
                         db.credentials(Apps.JD) +
-                        db.credentials(Apps.DOUYIN),
+                        db.credentials(Apps.DOUYIN) + db.credentials(Apps.XIANYU),
                 )
             }
         }
@@ -308,7 +326,9 @@ class PickupController(
     }
 
     suspend fun clearData() {
-        withContext(Dispatchers.IO) { db.clearAll() }
+        val removed = withContext(Dispatchers.IO) { db.pddWebLogins().also { db.clearAll() } }
+        removed.forEach { PddWebSync.clear(it.webProfile, it.uid) }
+        WebProfiles.clearXianyu()
         selectedUid = null
         refresh(initial = false)
     }
@@ -351,7 +371,14 @@ class PickupController(
     }
 
     suspend fun deleteAccount(app: String, uid: String) {
-        withContext(Dispatchers.IO) { db.deleteAccount(app, uid) }
+        val activeXianyu = app == Apps.XIANYU && credentials.any { it.app == app && it.uid == uid }
+        val removed = withContext(Dispatchers.IO) {
+            val login = if (app == Apps.PDD) db.pddWebLogins().find { it.uid == uid } else null
+            db.deleteAccount(app, uid)
+            login
+        }
+        removed?.let { PddWebSync.clear(it.webProfile, it.uid) }
+        if (activeXianyu) WebProfiles.clearXianyu()
         if (selectedUid == "$app|$uid") selectedUid = null
         refresh(initial = false)
     }
@@ -386,15 +413,17 @@ class PickupController(
         when (channel) {
             OutboundChannel.PDD -> {
                 if (config.pddOutboundCode.isNotEmpty()) return
-                val hasToken = credentials.any { it.app == Apps.PDD && it.token.isNotEmpty() }
-                val missing = config.pddIdentityCode.isEmpty() || config.pddIdentityExpireAt <= now
+                val hasToken = hasPddLogin()
+                val uid = selectedPddUid
+                val missing = pddOutbound(now).code.isEmpty()
                 val expiringSoon = config.pddIdentityExpireAt in 1L..(now + 60_000L)
                 if (!force && !missing && !expiringSoon) return
-                if (!force && now - lastAutoPddFetchMs < 25_000L) return
+                if (!force && uid == lastPddUid && now - lastAutoPddFetchMs < 25_000L) return
                 if (!hasToken && !force) {
                     // Still allow trying fallback config token once when empty.
                     if (!missing) return
                 }
+                lastPddUid = uid
                 lastAutoPddFetchMs = now
                 refreshPddOutbound(ctx)
             }
@@ -402,14 +431,18 @@ class PickupController(
             OutboundChannel.CAINIAO -> {
                 val uid = selectedCainiaoUid
                 val display = CainiaoStationCode.select(config, uid, now)
-                if (display?.source == "manual" || display?.source == "screen_barcode") return
-                if (!force && display != null && display.until > now + 60_000L) return
-                val hasCred = credentials.any { it.app == Apps.CAINIAO && it.token.isNotEmpty() }
+                if (display?.source == "manual" || (display?.source == "screen_barcode" && !force)) return
+                val hasCred = credentials.any { it.app == Apps.CAINIAO && it.token.isNotEmpty() && (uid == null || uid == it.uid) }
                 val hasVerifiedSeed = config.cainiaoTotpSeed.contains("\"codeTypeVerified\":true")
-                // 已过期/缺失时不走 30s 节流：本地 TOTP 换码是纯计算，多等一拍只会让界面
-                // 在 TOTP 窗口翻转后继续显示一段过期码。
-                val stale = display == null || display.until <= now
-                if (!force && !stale && lastCainiaoUid == uid && now - lastAutoCainiaoFetchMs in 0L..29_999L) return
+                val compatible = display != null && !CainiaoStationCode.isPreferred(display.code)
+                if (!force && display != null && display.until > now + 30_000L && (!compatible || !hasCred)) return
+                val gap = when {
+                    compatible && display.until > now + 60_000L -> 120_000L
+                    display == null && hasVerifiedSeed -> 0L
+                    display == null && cainiaoError.isNotEmpty() -> 60_000L
+                    else -> 15_000L
+                }
+                if (!force && lastCainiaoUid == uid && now - lastAutoCainiaoFetchMs in 0L until gap) return
                 refreshCainiaoOutbound(
                     ctx,
                     allowBrokerFallback = force || !hasCred || !hasVerifiedSeed,
@@ -425,8 +458,9 @@ class PickupController(
         if (refreshingPddCode) return "正在同步拼多多出库码…"
         refreshingPddCode = true
         return try {
+            val uid = selectedPddUid
             val res = withContext(Dispatchers.IO) {
-                PddStandalone.fetchIdentityCode(ctx.applicationContext)
+                PddStandalone.fetchIdentityCode(ctx.applicationContext, uid)
             }
             refresh(initial = false, silent = true)
             if (res.ok && res.code.isNotEmpty()) {
@@ -449,7 +483,6 @@ class PickupController(
         val uid = selectedCainiaoUid
         val previous = CainiaoStationCode.select(config, uid, System.currentTimeMillis())
         if (previous?.source == "manual") return "正在展示手动码，请先在编辑中恢复默认"
-        if (previous?.source == "screen_barcode") return "正在展示截屏条码，请在菜鸟刷新后重新识码"
         refreshingCainiaoCode = true
         lastAutoCainiaoFetchMs = System.currentTimeMillis()
         lastCainiaoUid = uid
@@ -457,14 +490,17 @@ class PickupController(
         return try {
             val res = withContext(Dispatchers.IO) {
                 runCatching {
-                    CainiaoOutbound.fetchIdentityCode(
-                        ctx.applicationContext,
+                    CainiaoOutbound.fetchDirect(
+                        ctx,
                         uid,
                         allowBrokerFallback,
                         brokerTimeoutMs,
                         forceRefresh,
                     )
-                }.getOrElse { CainiaoOutbound.Result(false, error = "获取失败，请稍后重试") }
+                }.getOrElse {
+                    if (it is kotlinx.coroutines.CancellationException) throw it
+                    CainiaoOutbound.Result(false, error = "获取失败，请稍后重试")
+                }
             }
             refresh(silent = true)
             if (uid != selectedCainiaoUid) return "账号已切换"
@@ -476,7 +512,7 @@ class PickupController(
                         "离线 CS80 码有效中（每10分钟自动换码）"
                     res.source == CainiaoStationCode.SOURCE_LOCAL_TOTP ->
                         "已切为菜鸟离线 CS80 码"
-                    else -> "已更新菜鸟出库码"
+                    else -> res.message()
                 }
             } else {
                 cainiaoError = res.error.ifBlank { "本次未返回有效出库码" }
@@ -530,7 +566,7 @@ class PickupController(
             val (base, extra) = if (richnessScore(first) >= richnessScore(second)) {
                 first.parcel to second.parcel
             } else second.parcel to first.parcel
-            val market = listOf(base, extra).firstOrNull { it.app in setOf(Apps.PDD, Apps.JD, Apps.DOUYIN) }
+            val market = listOf(base, extra).firstOrNull { it.app in setOf(Apps.PDD, Apps.JD, Apps.DOUYIN, Apps.XIANYU) }
             val purchase = market?.let {
                 val info = it.purchase.fill(if (it === base) extra.purchase else base.purchase)
                 info.copy(platform = it.purchase.label(it.app))

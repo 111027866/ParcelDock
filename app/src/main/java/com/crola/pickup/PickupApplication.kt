@@ -17,6 +17,7 @@ class PickupApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        com.crola.pickup.standalone.pdd.PddQr.cleanup(this)
         IngestHandler.onCredentialCaptured = { appCtx, _ ->
             AutoFetch.onCredentialCaptured(appCtx)
         }

@@ -181,6 +181,7 @@ data class ModuleConfig(
     /** Auto-fetched PDD global station identity barcode (/api/express_trackbox/generate_identification_code). */
     val pddIdentityCode: String = "",
     val pddIdentityExpireAt: Long = 0L,
+    val pddIdentityUid: String = "",
     /** Optional manual/screen-captured override for PDD outbound barcode (kept separate from Cainiao). */
     val pddOutboundCode: String = "",
 )
@@ -190,11 +191,15 @@ object Apps {
     const val CAINIAO = "cainiao"
     const val JD = "jd"
     const val DOUYIN = "douyin"
+    const val XIANYU = "xianyu"
     const val SCREEN = "screen"
 
     const val PKG_PDD = "com.xunmeng.pinduoduo"
+    internal fun acceptsProcess(pkg: String, processName: String) =
+        pkg != PKG_PDD || processName == PKG_PDD
     const val PKG_CAINIAO = "com.cainiao.wireless"
     const val PKG_TAOBAO = "com.taobao.taobao"
+    const val PKG_XIANYU = "com.taobao.idlefish"
     const val PKG_JD = "com.jd.jdlogistic"
     const val PKG_DOUYIN = "com.ss.android.ugc.livelite"
 
@@ -203,6 +208,7 @@ object Apps {
         CAINIAO -> "菜鸟"
         JD -> "京东快递"
         DOUYIN -> "抖音商城"
+        XIANYU -> "闲鱼"
         SCREEN -> "截屏识码"
         else -> app
     }

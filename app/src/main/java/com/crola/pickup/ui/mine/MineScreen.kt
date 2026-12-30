@@ -457,7 +457,7 @@ fun MineScreen(
                             )
                             AddAccountButton(
                                 dotColor = c.pdd,
-                                label = "拼多多 Hook 同步",
+                                label = "拼多多扫码登录",
                                 onClick = {
                                     haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     openClass("com.crola.pickup.standalone.pdd.PddStandaloneActivity")
@@ -488,6 +488,15 @@ fun MineScreen(
                                 modifier = Modifier.weight(1f),
                             )
                         }
+                        AddAccountButton(
+                            dotColor = appColor(Apps.XIANYU, c),
+                            label = "闲鱼登录",
+                            onClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                openClass("com.crola.pickup.standalone.xianyu.XianyuActivity")
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
                     }
                 }
             }
@@ -593,7 +602,7 @@ fun MineScreen(
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text("重新读取数据库", style = Type.bodyStrong, color = c.ink)
-                            Text("LSPosed API 102 · 仅存本机", style = Type.caption, color = c.inkFaint)
+                            Text("免 Root 可用 · 数据仅存本机", style = Type.caption, color = c.inkFaint)
                         }
                         RefreshButton(refreshing = controller.refreshing) {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)

@@ -22,7 +22,7 @@ object ParcelFields {
     private val trackingLabel = Regex("""^(?:快递单号|物流单号|运单号|运单编号)[为是：:\s]*""")
     private val mobile = Regex("""1[3-9][0-9]{9}""")
     private val date = Regex("""20[0-9]{2}-[01]?[0-9]-[0-3]?[0-9]""")
-    private val outbound = Regex("""(?i)(?:CS[A-Z0-9]{18}|dd[0-9]{20,32})""")
+    private val outbound = Regex("""(?i)(?:CS[A-Z0-9]{18}|XNST[A-Z0-9-]*|dd[0-9]{20,32})""")
     private val trackingKeys = listOf(
         "tracking_number", "trackingNumber", "ertracking_number", "erTrackingNumber",
         "trackingNo", "tracking_no", "mailNo", "mail_no",

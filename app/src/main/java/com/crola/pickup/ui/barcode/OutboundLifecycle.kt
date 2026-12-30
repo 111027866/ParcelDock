@@ -24,7 +24,7 @@ internal fun currentOutboundInfo(
     visible: Boolean = true,
 ): OutboundCodeInfo {
     val owner = LocalLifecycleOwner.current
-    val app = LocalContext.current.applicationContext
+    val context = LocalContext.current
     var clock by remember { mutableLongStateOf(0L) }
     val cfg = controller.config
     val enabled = visible && !controller.loading
@@ -33,7 +33,7 @@ internal fun currentOutboundInfo(
         if (!enabled) return@LaunchedEffect
         owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             while (isActive) {
-                controller.ensureOutboundFresh(app, channel)
+                controller.ensureOutboundFresh(context, channel)
                 delay(15_000L)
             }
         }

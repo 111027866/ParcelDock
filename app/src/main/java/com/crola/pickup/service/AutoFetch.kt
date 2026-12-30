@@ -182,7 +182,7 @@ object AutoFetch {
         // 拼多多: token-based, one fetch per stored credential (also supports Hook-captured fallback token).
         val pddCreds = db.credentials("pdd").filter { shouldRefresh("pdd", it.uid) }
         val hasPddHookToken = db.getConfig("pdd_access_token").isNotBlank()
-        if (pddCreds.isNotEmpty() || hasPddHookToken) {
+        if (pddCreds.isNotEmpty() || hasPddHookToken || db.pddWebLogins().isNotEmpty()) {
             val res = try {
                 PddStandalone.fetchAndStoreAll(ctx)
             } catch (t: Throwable) {
@@ -190,7 +190,7 @@ object AutoFetch {
                 emptyList()
             }
             refreshed += res.count { it.error.isEmpty() || it.withCode > 0 || it.parcels > 0 }
-            summary.append(" pdd=").append(res.joinToString(",") { "${it.uid.takeLast(4)}:${if (it.error.isEmpty()) "ok" else "err"}" })
+            summary.append(" pdd=").append(res.count { it.error.isEmpty() }).append('/').append(res.size)
         }
 
         // 菜鸟/淘宝: cookie snapshot per account -> MTOP.

@@ -67,9 +67,7 @@ import com.crola.pickup.ui.OutboundChannel
 import com.crola.pickup.ui.ParcelUi
 import com.crola.pickup.ui.PickupController
 import com.crola.pickup.ui.barcode.Code128Barcode
-import com.crola.pickup.ui.barcode.StationShortcut
 import com.crola.pickup.ui.barcode.currentOutboundInfo
-import com.crola.pickup.ui.barcode.openCainiaoStation
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.crola.pickup.store.IngestHandler
 import com.crola.pickup.ui.components.ActionButton
@@ -344,10 +342,6 @@ private fun QuickOutboundOverlay(
                         }
                     }
                 }
-            }
-
-            if (channel == OutboundChannel.CAINIAO) {
-                StationShortcut { openCainiaoStation(context) }
             }
 
             // Waiting pickup codes quick tray (so user can check codes & mark picked right after scanning!)
